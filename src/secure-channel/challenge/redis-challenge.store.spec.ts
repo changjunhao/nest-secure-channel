@@ -1,3 +1,9 @@
+/*
+ * 用途：验证 challenge 的哈希键、NX/PX 创建、损坏记录处理和原子比较删除结果映射。
+ * Purpose: Verify hashed challenge keys, NX/PX creation, malformed-record handling, and atomic compare-and-delete result mapping.
+ * 运行位置：Vitest 单元测试进程，Redis API 使用 mock。
+ * Runtime: The Vitest unit-test process with mocked Redis APIs.
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RedisService } from '../../redis/redis.service.js';
 import {
@@ -27,6 +33,8 @@ describe('RedisChallengeStore', () => {
   };
   let store: RedisChallengeStore;
 
+  // 每个用例获得干净的 set/get/eval 调用历史。
+  // Give each case clean set/get/eval call history.
   beforeEach(() => {
     vi.clearAllMocks();
     store = new RedisChallengeStore(redis);

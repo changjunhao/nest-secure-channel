@@ -1,3 +1,9 @@
+/*
+ * 用途：用 mock 协作者验证消息交换的安全调用顺序、消费失败不加密响应，以及查询字符串在密码学处理前被拒绝。
+ * Purpose: Use mocked collaborators to verify safe exchange ordering, no response encryption after consumption failure, and query-string rejection before cryptography.
+ * 运行位置：Vitest 单元测试进程，不执行真实 JWE 或 Redis 操作。
+ * Runtime: The Vitest unit-test process; no real JWE or Redis operations are performed.
+ */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChallengeService } from './challenge/challenge.service.js';
 import {
@@ -11,6 +17,11 @@ import {
 import { SecureChannelService } from './secure-channel.service.js';
 import { StoredChallenge } from './secure-channel.types.js';
 
+/**
+ * 创建满足外层 Schema 的占位信封；真实密码学结果由 mock 提供。
+ * Create a placeholder envelope satisfying the outer schema; cryptographic results are supplied by mocks.
+ * @returns 可用于编排测试的请求信封。/ Request envelope suitable for orchestration tests.
+ */
 function envelope(): SecureRequestEnvelope {
   return secureEnvelopeSchema.parse({
     nonce: 'A'.repeat(43),
@@ -36,6 +47,8 @@ describe('SecureChannelService', () => {
   let stored: StoredChallenge;
   let decrypted: DecryptedRequest;
 
+  // 重置调用顺序记录，并为一次合法交换准备默认成功的协作者。
+  // Reset call-order history and configure collaborators to succeed by default for a valid exchange.
   beforeEach(() => {
     vi.clearAllMocks();
     stored = { key: 'key', raw: 'raw' } as StoredChallenge;

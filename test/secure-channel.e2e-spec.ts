@@ -1,3 +1,9 @@
+/*
+ * 用途：通过真实 NestJS 应用、Node 客户端、JWE 和隔离 Redis 验证安全通道端到端行为。
+ * Purpose: Verify secure-channel end-to-end behavior with a real NestJS application, Node client, JWE, and isolated Redis.
+ * 运行位置：Vitest e2e 测试进程，由 `pnpm run test:e2e` 加载；覆盖交换、防重放、错误、HTTPS、TTL、限流和请求体上限。
+ * Runtime: The Vitest e2e process loaded by `pnpm run test:e2e`; covers exchange, replay protection, errors, HTTPS, TTL, throttling, and body limits.
+ */
 import { SecureChannelClient } from '../clients/node/secure-channel-client.js';
 import { SecureRequestEnvelope } from '../src/secure-channel/secure-channel.schemas.js';
 import {
@@ -12,6 +18,12 @@ import {
   TestKey,
 } from './helpers/secure-channel-test-keys.js';
 
+/**
+ * 从真实服务端获取 JWKS 和 challenge，再手工准备一份合法加密请求。
+ * Obtain JWKS and a challenge from the real server, then prepare a valid encrypted request manually.
+ * @param baseUrl 当前测试应用的随机端口 URL。/ Random-port URL of the current test application.
+ * @returns 加密信封、响应私钥及原始 challenge HTTP 响应。/ Encrypted envelope, response private key, and raw challenge HTTP response.
+ */
 async function prepareRequest(baseUrl: string) {
   const keys = await (await fetch(`${baseUrl}/v1/secure-channel/keys`)).json();
   const challengeResponse = await fetch(
@@ -27,6 +39,14 @@ async function prepareRequest(baseUrl: string) {
   return { ...encrypted, challengeResponse };
 }
 
+/**
+ * 把同一信封提交到消息端点，可附加查询字符串以测试固定上下文限制。
+ * Submit an envelope to the message endpoint, optionally adding a query string to test fixed-context restrictions.
+ * @param baseUrl 当前测试应用 URL。/ Current test application URL.
+ * @param envelope 要提交的请求信封。/ Request envelope to submit.
+ * @param suffix 可选 URL 后缀，例如测试用查询字符串。/ Optional URL suffix, such as a test query string.
+ * @returns fetch 的原始 HTTP 响应 Promise。/ Promise for the raw fetch HTTP response.
+ */
 function postEnvelope(
   baseUrl: string,
   envelope: SecureRequestEnvelope,
@@ -49,11 +69,15 @@ describe('Secure channel (e2e)', () => {
     key = await generateTestKey();
   });
 
+  // 每个场景清空隔离数据库并重新登记应用列表，避免 challenge 和限流状态串扰。
+  // Clear the isolated database and reset the application registry for each scenario so challenges and throttles do not leak.
   beforeEach(async () => {
     contexts = [];
     await flushTestRedis(redis.url);
   });
 
+  // 按启动的逆序关闭本用例所有应用，再于 afterAll 停止 Redis。
+  // Close every application from this case in reverse startup order, then stop Redis in afterAll.
   afterEach(async () => {
     for (const context of contexts.reverse()) {
       await context.app.close();
@@ -64,6 +88,12 @@ describe('Secure channel (e2e)', () => {
     await redis.stop();
   });
 
+  /**
+   * 启动一个测试应用并登记到 afterEach 清理列表。
+   * Start one test application and register it for afterEach cleanup.
+   * @param env 仅对本次启动覆盖的环境变量。/ Environment overrides applied only to this startup.
+   * @returns 应用关闭句柄和实际 URL。/ Application shutdown handle and actual URL.
+   */
   async function boot(env?: Record<string, string>) {
     const context = await startTestApp({ redisUrl: redis.url, key, env });
     contexts.push(context);
@@ -98,6 +128,8 @@ describe('Secure channel (e2e)', () => {
     expect(prepared.challengeResponse.status).toBe(200);
   });
 
+  // 32 路并发只证明 Redis 原子消费产生一个赢家，不证明业务副作用具备持久化 exactly-once 语义。
+  // The 32-way race proves one atomic-consumption winner, not durable exactly-once business side effects.
   it('allows only one of 32 concurrent copies of the same request', async () => {
     const context = await boot();
     const { envelope } = await prepareRequest(context.url);
@@ -181,6 +213,8 @@ describe('Secure channel (e2e)', () => {
     expect(statuses).toEqual([200, 200, 200, 429]);
   });
 
+  // 413 由 Controller 之前的 JSON body parser 产生，不是 SecureChannelFilter 创建的响应。
+  // The JSON body parser produces 413 before the controller; SecureChannelFilter does not create this response.
   it('rejects bodies above the parser limit', async () => {
     const context = await boot();
     const response = await fetch(`${context.url}/v1/secure-channel/messages`, {

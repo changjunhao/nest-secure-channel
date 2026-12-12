@@ -1,3 +1,9 @@
+/*
+ * 用途：验证 challenge 签发时的随机数和上下文绑定，以及无效记录和消费竞争失败都会被拒绝。
+ * Purpose: Verify nonce generation and context binding during issuance, plus rejection of invalid records and lost consumption races.
+ * 运行位置：Vitest 单元测试进程，存储、配置和密钥服务均使用测试替身。
+ * Runtime: The Vitest unit-test process with test doubles for storage, configuration, and keys.
+ */
 import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockedFunction } from 'vitest';
@@ -20,6 +26,11 @@ const config = {
 } as unknown as ConfigService<Environment, true>;
 const keys = { getActiveKid: () => 'key-1' } as KeyProviderService;
 
+/**
+ * 创建一份当前有效的存储记录，测试可只修改 kid 或到期时间来模拟失败场景。
+ * Create a currently valid stored record that tests can adjust by kid or expiry to simulate failure scenarios.
+ * @returns 带原始字符串和解析记录的 challenge。/ Challenge containing both raw and parsed records.
+ */
 function storedChallenge(): StoredChallenge {
   const issuedAt = Date.now();
   return {
@@ -43,6 +54,8 @@ describe('ChallengeService', () => {
   let findMock: MockedFunction<ChallengeStore['find']>;
   let consumeMock: MockedFunction<ChallengeStore['consume']>;
 
+  // 为每个用例重建存储 mock，分别观察创建、查找和消费调用。
+  // Recreate storage mocks for each case to observe create, find, and consume calls independently.
   beforeEach(() => {
     createMock = vi.fn<ChallengeStore['create']>().mockResolvedValue(true);
     findMock = vi.fn<ChallengeStore['find']>();

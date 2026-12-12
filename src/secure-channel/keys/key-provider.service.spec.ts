@@ -1,3 +1,9 @@
+/*
+ * 用途：验证密钥环只公开公共字段，并覆盖历史密钥、重复 kid、错误指纹和退役密钥行为。
+ * Purpose: Verify that the key ring publishes public fields only, and cover previous keys, duplicate kids, mismatched thumbprints, and retired keys.
+ * 运行位置：Vitest 单元测试进程。
+ * Runtime: The Vitest unit-test process.
+ */
 import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Environment } from '../../config/environment.js';
@@ -7,6 +13,13 @@ import {
 } from '../../../test/helpers/secure-channel-test-keys.js';
 import { KeyProviderService } from './key-provider.service.js';
 
+/**
+ * 把测试密钥环序列化为服务实际读取的配置结构。
+ * Serialize a test key ring into the configuration structure read by the service.
+ * @param keys 要放入配置环的测试密钥。/ Test keys to place in the configured ring.
+ * @param activeKid 应作为当前活动密钥的 kid。/ Key ID that should be treated as active.
+ * @returns KeyProviderService 所需的配置替身。/ Configuration double required by KeyProviderService.
+ */
 function configFor(keys: TestKey[], activeKid: string) {
   const values = {
     SECURE_CHANNEL_PRIVATE_KEYS_JSON: JSON.stringify(
@@ -23,6 +36,8 @@ describe('KeyProviderService', () => {
   let current: TestKey;
   let previous: TestKey;
 
+  // current 模拟新活动密钥，previous 模拟轮换前仍保留或已经退役的密钥。
+  // current represents the new active key; previous represents a retained or retired pre-rotation key.
   beforeEach(async () => {
     current = await generateTestKey();
     previous = await generateTestKey();
