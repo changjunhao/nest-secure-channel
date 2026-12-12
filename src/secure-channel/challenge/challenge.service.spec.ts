@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MockedFunction } from 'vitest';
 import { Environment } from '../../config/environment.js';
 import { KeyProviderService } from '../keys/key-provider.service.js';
 import {
@@ -38,14 +39,14 @@ function storedChallenge(): StoredChallenge {
 describe('ChallengeService', () => {
   let store: ChallengeStore;
   let service: ChallengeService;
-  let createMock: ReturnType<typeof vi.fn>;
-  let findMock: ReturnType<typeof vi.fn>;
-  let consumeMock: ReturnType<typeof vi.fn>;
+  let createMock: MockedFunction<ChallengeStore['create']>;
+  let findMock: MockedFunction<ChallengeStore['find']>;
+  let consumeMock: MockedFunction<ChallengeStore['consume']>;
 
   beforeEach(() => {
-    createMock = vi.fn().mockResolvedValue(true);
-    findMock = vi.fn();
-    consumeMock = vi.fn().mockResolvedValue(true);
+    createMock = vi.fn<ChallengeStore['create']>().mockResolvedValue(true);
+    findMock = vi.fn<ChallengeStore['find']>();
+    consumeMock = vi.fn<ChallengeStore['consume']>().mockResolvedValue(true);
     store = {
       create: createMock,
       find: findMock,
