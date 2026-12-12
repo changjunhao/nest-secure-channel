@@ -4,11 +4,10 @@ const { privateKey } = await generateKeyPair('ECDH-ES', {
   crv: 'P-256',
   extractable: true,
 });
-const publicJwk = await exportJWK(privateKey);
-const kid = await calculateJwkThumbprint(publicJwk, 'sha256');
-const privateJwk = {
-  ...publicJwk,
-  d: publicJwk.d,
+const privateJwk = await exportJWK(privateKey);
+const kid = await calculateJwkThumbprint(privateJwk, 'sha256');
+const configuredJwk = {
+  ...privateJwk,
   kid,
   alg: 'ECDH-ES',
   use: 'enc',
@@ -16,6 +15,6 @@ const privateJwk = {
 
 console.log('Add these values to .env (single-line JSON):');
 console.log(
-  `SECURE_CHANNEL_PRIVATE_KEYS_JSON='${JSON.stringify([privateJwk])}'`,
+  `SECURE_CHANNEL_PRIVATE_KEYS_JSON='${JSON.stringify([configuredJwk])}'`,
 );
 console.log(`SECURE_CHANNEL_ACTIVE_KID='${kid}'`);
