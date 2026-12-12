@@ -1,0 +1,429 @@
+# nest-secure-channel
+
+A NestJS-based secure communication channel designed to provide standard JWE request and response encryption, cross-instance one-time nonce replay protection, and shared rate limiting on top of HTTPS.
+
+The project is intended to validate and host a secure communication protocol. It does not invent custom cryptographic algorithms or present client-side encryption as absolute protection against packet capture or scraping.
+
+> **Current status**: The repository is at the initialization stage and currently contains only the base NestJS application. This document also describes the target architecture and implementation conventions for the first release. Dependencies, configuration, endpoints, and scripts marked as “planned” will be introduced by their corresponding development steps.
+
+## Security Goals
+
+The first release is planned to:
+
+- Encrypt application requests and successful responses using Flattened JWE.
+- Use `ECDH-ES`, `P-256`, and `A256GCM`, with `jose` handling the standard cryptographic details.
+- Manage short-lived challenges with Redis TTLs and consume one-time nonces through an atomic Lua compare-and-delete operation.
+- Bind the nonce, request ID, HTTP method, path, audience, and key thumbprints to the JWE AAD.
+- Ensure that the same encrypted request reaches the business logic at most once in both single-instance and multi-instance deployments.
+- Use shared Redis-backed rate limiting for challenge issuance and message submission.
+- Provide a Node.js reference client and integration tests against a real Redis instance.
+
+## Security Boundaries
+
+Application-layer encryption can only increase the cost of packet capture, protocol reverse engineering, and automated scraping. It does not change the fact that the client must handle plaintext data.
+
+- HTTPS authenticates the server and protects network transport; JWE is not a replacement for TLS.
+- Anyone who controls the client runtime can still read data before encryption or after decryption, modify the code, or hook client functions.
+- Scrapers can execute the normal client workflow, so replay protection is not equivalent to scraping prevention.
+- JWE does not provide client authentication. Real applications still require authentication, authorization, quotas, and behavioral risk controls.
+- Encryption does not hide traffic metadata such as IP addresses, timing, routes, or message sizes.
+- The first release does not implement a login system, browser UI, CAPTCHA platform, or complete business idempotency system.
+
+## Technology Stack
+
+### Existing Foundation
+
+- NestJS 12
+- `@nestjs/platform-node` with `NodeAdapter`
+- TypeScript 6, ESM, and NodeNext
+- pnpm
+- Vitest and Supertest
+
+### Planned Dependencies
+
+| Dependency              | Purpose                                                         |
+| ----------------------- | --------------------------------------------------------------- |
+| `jose 6.x`              | Flattened JWE, JWK, JWKS, and JWK thumbprints                   |
+| `redis 6.x`             | Challenge storage, atomic consumption, and shared rate limiting |
+| `@nestjs/config`        | Environment configuration loading                               |
+| `zod 4.x`               | Environment, envelope, and application payload validation       |
+| `@nestjs/throttler`     | Route-level rate-limiting lifecycle                             |
+| `helmet`                | Baseline HTTP security headers                                  |
+| `tsx`                   | Local TypeScript client and key utility execution               |
+| `@testcontainers/redis` | Integration tests against a real Redis instance                 |
+
+The project will not introduce `node-rsa`, `crypto-js`, or a custom RSA/AES construction. The first release will not maintain a second HPKE implementation in parallel.
+
+## Target Architecture
+
+```text
+Node.js Client                         NestJS Server
+      │                                      │
+      │  GET /v1/secure-channel/keys          │
+      │──────────────────────────────────────>│
+      │             Public JWKS                │
+      │<──────────────────────────────────────│
+      │                                      │
+      │  POST /v1/secure-channel/challenges   │
+      │──────────────────────────────────────>│
+      │                        Redis SET NX PX │
+      │                                      │
+      │       nonce, expiresAt, kid            │
+      │<──────────────────────────────────────│
+      │                                      │
+      │ Generate request ID and one-time       │
+      │ response key pair                      │
+      │ Build AAD and create request JWE       │
+      │                                      │
+      │  POST /v1/secure-channel/messages     │
+      │──────────────────────────────────────>│
+      │                                      │
+      │         Challenge precheck             │
+      │         Authenticated JWE decryption   │
+      │         AAD and payload validation     │
+      │         Atomic Redis Lua nonce use     │
+      │         Execute business logic once    │
+      │         Encrypt response with          │
+      │         the response public key        │
+      │                                      │
+      │              Response Flattened JWE    │
+      │<──────────────────────────────────────│
+      │                                      │
+      │ Decrypt with the response private key  │
+      │ and verify the response context        │
+```
+
+## Protocol Specification (Planned)
+
+### HTTP Endpoints
+
+| Method | Path                            | Description                                                                             |
+| ------ | ------------------------------- | --------------------------------------------------------------------------------------- |
+| `GET`  | `/v1/secure-channel/keys`       | Return the public JWKS for keys that are still accepted; short-lived caching is allowed |
+| `POST` | `/v1/secure-channel/challenges` | Create a short-lived one-time challenge; responses must not be cached                   |
+| `POST` | `/v1/secure-channel/messages`   | Submit an encrypted envelope; successful responses contain a new Flattened JWE          |
+
+Challenges use `POST` because issuance creates a stateful Redis record. The initial message route is fixed and does not accept query parameters, avoiding URL normalization differences.
+
+### Random Values and Expiration
+
+- The nonce is a 32-byte random value generated by `node:crypto` and encoded with Base64URL.
+- Redis keys use the SHA-256 digest of the nonce rather than the plaintext nonce.
+- The request ID is a client-generated random value of at least 16 bytes, encoded with Base64URL.
+- The default challenge TTL is 60 seconds, with a configurable maximum of 120 seconds. Redis TTL is authoritative, and challenges cannot be renewed.
+- The nonce is used only for replay protection and must never be used as an AES-GCM IV.
+- CEKs, ephemeral ECDH keys, and IVs are all generated by `jose`.
+
+### Request Envelope
+
+The outer JSON object contains exactly:
+
+| Field         | Description                                                            |
+| ------------- | ---------------------------------------------------------------------- |
+| `nonce`       | The one-time nonce issued by the server                                |
+| `requestId`   | The random ID generated by the client for this request                 |
+| `responseKey` | The P-256 response public JWK generated by the client for this request |
+| `jwe`         | The Flattened JWE JSON encrypted with the server public key            |
+
+The `responseKey` must contain public fields only. Its private key remains in the memory of the current client invocation and is never written to disk, cookies, or persistent storage.
+
+The request JWE protected header contains exactly:
+
+- `alg=ECDH-ES`
+- `enc=A256GCM`
+- The server `kid`
+- The protocol version
+
+JWE compression, unknown `crit` headers, unprotected application headers, and multi-recipient forms are forbidden.
+
+### Request AAD
+
+The request AAD is the UTF-8 JSON encoding of the following fixed-order array:
+
+```text
+[
+  'nest-secure-channel/request',
+  1,
+  audience,
+  nonce,
+  requestId,
+  'POST',
+  '/v1/secure-channel/messages',
+  serverKid,
+  responseKeyThumbprint
+]
+```
+
+The server reconstructs the expected AAD from the challenge record, actual route, and envelope. After authenticated JWE decryption, it must compare the returned `additionalAuthenticatedData` byte-for-byte with the expected value before validating the plaintext schema.
+
+Before decryption, outer envelope fields are used only for candidate key lookup and inexpensive prechecks. They are not treated as trusted data.
+
+### Response Encryption
+
+The ephemeral `epk` generated inside the request JWE cannot be reused to encrypt the response because the client does not possess the private key corresponding to that internal ephemeral key.
+
+Instead, the server performs an independent `ECDH-ES + A256GCM` encryption using the one-time `responseKey` bound to the request through AAD. The response AAD is:
+
+```text
+[
+  'nest-secure-channel/response',
+  1,
+  audience,
+  nonce,
+  requestId,
+  'POST',
+  '/v1/secure-channel/messages'
+]
+```
+
+The client decrypts the response with the private response key for that invocation and verifies the algorithm, AAD, nonce, and request ID. Requests and responses do not reuse CEKs or IVs, and no custom key derivation rules are introduced.
+
+### Replay Protection Pipeline
+
+Message processing must follow this single sequence:
+
+```text
+Body/schema precheck
+  → Challenge precheck
+  → Authenticated JWE decryption
+  → AAD and payload validation
+  → Atomic Redis Lua nonce consumption
+  → Business logic executed at most once
+  → New response JWE
+```
+
+Key constraints:
+
+- Invalid ciphertext, incorrect AAD, or an invalid payload does not consume the challenge.
+- Only the instance that successfully consumes the nonce atomically may execute the business operation.
+- The nonce is consumed before business side effects and is never restored after a business failure.
+- Redis failures or uncertain consumption outcomes return `503`; there is no in-memory fallback and no blind retry.
+- Real business operations with side effects require a separate idempotency key. A one-time nonce is not a long-term idempotency mechanism.
+
+### Error Protocol
+
+Secure channel errors use `application/problem+json` and return a stable error code, a generic description, and a server request ID. Underlying JOSE exceptions are never exposed.
+
+| HTTP Status | Error Code                   | Scenario                                                     |
+| ----------- | ---------------------------- | ------------------------------------------------------------ |
+| `400`       | `INVALID_ENVELOPE`           | Invalid outer structure or fields                            |
+| `400`       | `INVALID_ENCRYPTED_REQUEST`  | JWE, AAD, or context authentication failure                  |
+| `400`       | `CHALLENGE_INVALID`          | Missing, expired, consumed, or context-mismatched challenge  |
+| `413`       | Handled by the body parser   | Request body exceeds the configured limit                    |
+| `429`       | Rate-limit response          | Challenge or message request quota exceeded                  |
+| `503`       | `SECURE_CHANNEL_UNAVAILABLE` | Redis is unavailable or the consumption outcome is uncertain |
+
+## Configuration Specification (Planned)
+
+The `.env.example` file contains configuration names and non-sensitive examples only. Real private keys are injected through an untracked local environment file or the deployment platform's secret manager.
+
+| Environment Variable               | Default or Example       | Description                                                                       |
+| ---------------------------------- | ------------------------ | --------------------------------------------------------------------------------- |
+| `NODE_ENV`                         | `development`            | Runtime environment                                                               |
+| `PORT`                             | `3000`                   | HTTP listening port                                                               |
+| `REDIS_URL`                        | `redis://localhost:6379` | Redis connection URL                                                              |
+| `SECURE_CHANNEL_PRIVATE_KEYS_JSON` | None                     | Current and previous P-256 private JWK set                                        |
+| `SECURE_CHANNEL_ACTIVE_KID`        | None                     | Active key ID used for newly issued challenges                                    |
+| `SECURE_CHANNEL_AUDIENCE`          | `nest-secure-channel`    | Environment and purpose isolation identifier                                      |
+| `SECURE_CHANNEL_CHALLENGE_TTL_MS`  | `60000`                  | Challenge TTL, capped at `120000`                                                 |
+| `SECURE_CHANNEL_BODY_LIMIT`        | `64kb`                   | Outer JSON request body limit                                                     |
+| `SECURE_CHANNEL_PLAINTEXT_LIMIT`   | `16kb`                   | Decrypted plaintext limit                                                         |
+| `TRUST_PROXY`                      | None                     | Actual proxy addresses or subnets, such as `loopback` in a controlled environment |
+
+Rate-limiting parameters must also be configurable through environment variables. Initial suggested limits are 10 challenge requests per IP per minute and 20 message requests per IP per minute, adjusted for real workloads and NAT scenarios.
+
+Startup must fail when:
+
+- A private key is missing or malformed.
+- A key is not an EC P-256 key.
+- A `kid` is duplicated or the active `kid` does not exist.
+- A TTL, message size limit, or rate-limiting parameter is outside its allowed range.
+- A production environment attempts to generate and silently use an ephemeral master key.
+
+## Local Development
+
+### Prerequisites
+
+- Node.js 24 or later
+- pnpm 12 or later
+- Docker for local Redis and Testcontainers integration tests
+
+### Current Starter Application
+
+The base application currently supports:
+
+```bash
+pnpm install
+pnpm start:dev
+```
+
+Only the starter application route is available at this stage. The secure communication endpoints have not been implemented yet.
+
+### Complete Secure Channel (Planned)
+
+After the corresponding development steps are complete, the local workflow will be:
+
+```bash
+# Install dependencies
+pnpm install
+
+# Start local Redis
+docker compose up -d redis
+
+# Generate a local key and follow the command output to configure
+# an untracked environment file
+pnpm key:generate
+
+# Start the server
+pnpm start:dev
+
+# Run the Node.js reference client in another terminal
+pnpm client:exchange
+```
+
+Stop local Redis:
+
+```bash
+docker compose down
+```
+
+Never commit generated private keys, `.env` files, certificates, or local logs to version control.
+
+## Testing and Quality Checks
+
+Existing scripts:
+
+```bash
+# Unit tests
+pnpm test
+
+# Watch mode
+pnpm test:watch
+
+# Coverage
+pnpm test:cov
+
+# End-to-end tests
+pnpm run test:e2e
+
+# Build
+pnpm build
+
+# Lint
+pnpm lint
+```
+
+A `pnpm typecheck` script is planned. Formatting and linting will also be extended to cover `src`, `test`, `clients`, and `scripts`.
+
+Full validation after the secure channel is implemented:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm run test:e2e
+pnpm build
+```
+
+Integration tests must cover:
+
+- A complete bidirectional JWE exchange using the real Node.js client.
+- Sequential replay of the same JWE, with only the first request succeeding.
+- At least 32 concurrent replay requests, with exactly one success and exactly one business handler invocation.
+- Two NestJS instances sharing Redis while still allowing the nonce to be consumed only once.
+- Rejection of expired challenges, incorrect contexts, and modified ciphertext, AAD, or tags.
+- Invalid requests not consuming valid challenges.
+- Redis disconnections returning `503`, with no in-memory fallback path.
+- Challenge and message rate limits returning `429`.
+- Public JWKS responses containing no private fields such as `d`.
+- Logs containing no plaintext, nonces, complete JWEs, private keys, or raw cryptographic exceptions.
+- Every e2e test explicitly using `NodeAdapter` to avoid accidentally falling back to Express.
+- The existing `GET /` behavior remaining unchanged.
+
+## Deployment and Key Rotation
+
+### HTTPS and Proxies
+
+Production environments must use a trusted reverse proxy or load balancer to provide:
+
+- TLS 1.2/1.3.
+- Valid certificates with automated renewal.
+- HTTP-to-HTTPS redirects.
+- HSTS.
+- Edge request size and timeout limits.
+
+The NestJS application port must not bypass the proxy and be exposed directly to the public network. `NodeAdapter`'s `trustProxy` option must contain only actual proxy addresses or subnets. Never trust every proxy unconditionally, and do not use the numeric hop counts that `NodeAdapter` does not support.
+
+Local development and tests may use HTTP only on explicitly configured loopback addresses.
+
+### Key Rotation
+
+The rotation sequence is fixed:
+
+1. Give every application instance the ability to decrypt with the new private key.
+2. Publish a JWKS containing the new public key.
+3. Switch newly issued challenges to the new active `kid`.
+4. Retain the old private key until the maximum old challenge TTL and all in-flight requests have expired.
+5. Remove the old private key and never reuse its `kid`.
+
+Emergency revocation may intentionally invalidate unconsumed challenges, but a revoked key must never remain trusted.
+
+### Logging and Caching
+
+- Challenge and message responses set `Cache-Control: no-store`.
+- Logs contain only request IDs, event names, status codes, durations, and necessary non-sensitive `kid` values.
+- Request bodies, response bodies, decrypted plaintext, private keys, nonces, and complete JWEs are never logged.
+- Each application process reuses a single Redis client; never create a connection per request.
+- Redis security commands disable the offline queue to prevent non-idempotent commands from being sent again after reconnection.
+
+## Planned Project Layout
+
+```text
+nest-secure-channel/
+├── clients/node/
+│   ├── exchange.ts
+│   ├── secure-channel-client.ts
+│   └── secure-channel-client.spec.ts
+├── scripts/
+│   └── generate-local-key.ts
+├── src/
+│   ├── config/
+│   ├── redis/
+│   │   ├── redis.module.ts
+│   │   ├── redis.service.ts
+│   │   └── redis-throttler.storage.ts
+│   ├── secure-channel/
+│   │   ├── challenge/
+│   │   ├── crypto/
+│   │   ├── keys/
+│   │   ├── secure-channel.controller.ts
+│   │   ├── secure-channel.errors.ts
+│   │   ├── secure-channel.filter.ts
+│   │   ├── secure-channel.module.ts
+│   │   ├── secure-channel.schemas.ts
+│   │   ├── secure-channel.service.ts
+│   │   └── secure-channel.types.ts
+│   ├── app.module.ts
+│   └── main.ts
+├── test/
+│   ├── helpers/
+│   ├── secure-channel.e2e-spec.ts
+│   └── secure-channel.multi-instance.e2e-spec.ts
+├── .env.example
+├── compose.yaml
+└── package.json
+```
+
+## Implementation Order
+
+1. Establish dependencies, configuration validation, local Redis, and the key generation utility.
+2. Implement the Redis lifecycle, shared rate limiting, and server key ring.
+3. Implement challenge issuance, prechecks, and atomic Lua consumption.
+4. Implement JWE encoding and decoding, AAD, and one-time response keys.
+5. Connect the SecureChannel module and the single business execution path.
+6. Configure NodeAdapter, the HTTPS baseline, Helmet, and resource limits.
+7. Implement the Node.js reference client.
+8. Complete unit tests, real Redis tests, dual-instance concurrency tests, and all quality checks.
+
+Unit tests for each component are completed with their corresponding step rather than deferred until the end.
