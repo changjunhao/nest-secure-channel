@@ -4,11 +4,11 @@ A NestJS-based secure communication channel designed to provide standard JWE req
 
 The project is intended to validate and host a secure communication protocol. It does not invent custom cryptographic algorithms or present client-side encryption as absolute protection against packet capture or scraping.
 
-> **Current status**: The repository is at the initialization stage and currently contains only the base NestJS application. This document also describes the target architecture and implementation conventions for the first release. Dependencies, configuration, endpoints, and scripts marked as “planned” will be introduced by their corresponding development steps.
+> **Current status**: The secure channel, Node.js reference client, Redis-backed replay protection, and unit/integration test suites are implemented. The commands and protocol details below describe the current repository.
 
 ## Security Goals
 
-The first release is planned to:
+The current release:
 
 - Encrypt application requests and successful responses using Flattened JWE.
 - Use `ECDH-ES`, `P-256`, and `A256GCM`, with `jose` handling the standard cryptographic details.
@@ -39,7 +39,7 @@ Application-layer encryption can only increase the cost of packet capture, proto
 - pnpm
 - Vitest and Supertest
 
-### Planned Dependencies
+### Runtime Dependencies
 
 | Dependency              | Purpose                                                         |
 | ----------------------- | --------------------------------------------------------------- |
@@ -52,9 +52,9 @@ Application-layer encryption can only increase the cost of packet capture, proto
 | `tsx`                   | Local TypeScript client and key utility execution               |
 | `@testcontainers/redis` | Integration tests against a real Redis instance                 |
 
-The project will not introduce `node-rsa`, `crypto-js`, or a custom RSA/AES construction. The first release will not maintain a second HPKE implementation in parallel.
+The project does not introduce `node-rsa`, `crypto-js`, or a custom RSA/AES construction. It does not maintain a second HPKE implementation in parallel.
 
-## Target Architecture
+## Architecture
 
 ```text
 Node.js Client                         NestJS Server
@@ -93,7 +93,7 @@ Node.js Client                         NestJS Server
       │ and verify the response context        │
 ```
 
-## Protocol Specification (Planned)
+## Protocol Specification
 
 ### HTTP Endpoints
 
@@ -210,27 +210,31 @@ Secure channel errors use `application/problem+json` and return a stable error c
 | `400`       | `INVALID_ENCRYPTED_REQUEST`  | JWE, AAD, or context authentication failure                  |
 | `400`       | `CHALLENGE_INVALID`          | Missing, expired, consumed, or context-mismatched challenge  |
 | `413`       | Handled by the body parser   | Request body exceeds the configured limit                    |
-| `429`       | Rate-limit response          | Challenge or message request quota exceeded                  |
+| `429`       | `RATE_LIMITED`               | Challenge or message request quota exceeded                  |
 | `503`       | `SECURE_CHANNEL_UNAVAILABLE` | Redis is unavailable or the consumption outcome is uncertain |
+| `403`       | `HTTPS_REQUIRED`             | Production request did not arrive over HTTPS                 |
 
-## Configuration Specification (Planned)
+## Configuration
 
 The `.env.example` file contains configuration names and non-sensitive examples only. Real private keys are injected through an untracked local environment file or the deployment platform's secret manager.
 
-| Environment Variable               | Default or Example       | Description                                                                       |
-| ---------------------------------- | ------------------------ | --------------------------------------------------------------------------------- |
-| `NODE_ENV`                         | `development`            | Runtime environment                                                               |
-| `PORT`                             | `3000`                   | HTTP listening port                                                               |
-| `REDIS_URL`                        | `redis://localhost:6379` | Redis connection URL                                                              |
-| `SECURE_CHANNEL_PRIVATE_KEYS_JSON` | None                     | Current and previous P-256 private JWK set                                        |
-| `SECURE_CHANNEL_ACTIVE_KID`        | None                     | Active key ID used for newly issued challenges                                    |
-| `SECURE_CHANNEL_AUDIENCE`          | `nest-secure-channel`    | Environment and purpose isolation identifier                                      |
-| `SECURE_CHANNEL_CHALLENGE_TTL_MS`  | `60000`                  | Challenge TTL, capped at `120000`                                                 |
-| `SECURE_CHANNEL_BODY_LIMIT`        | `64kb`                   | Outer JSON request body limit                                                     |
-| `SECURE_CHANNEL_PLAINTEXT_LIMIT`   | `16kb`                   | Decrypted plaintext limit                                                         |
-| `TRUST_PROXY`                      | None                     | Actual proxy addresses or subnets, such as `loopback` in a controlled environment |
+| Environment Variable                 | Default or Example       | Description                                                                       |
+| ------------------------------------ | ------------------------ | --------------------------------------------------------------------------------- |
+| `NODE_ENV`                           | `development`            | Runtime environment                                                               |
+| `PORT`                               | `3000`                   | HTTP listening port                                                               |
+| `REDIS_URL`                          | `redis://localhost:6379` | Redis connection URL                                                              |
+| `SECURE_CHANNEL_PRIVATE_KEYS_JSON`   | None                     | Current and previous P-256 private JWK set                                        |
+| `SECURE_CHANNEL_ACTIVE_KID`          | None                     | Active key ID used for newly issued challenges                                    |
+| `SECURE_CHANNEL_AUDIENCE`            | `nest-secure-channel`    | Environment and purpose isolation identifier                                      |
+| `SECURE_CHANNEL_CHALLENGE_TTL_MS`    | `60000`                  | Challenge TTL, capped at `120000`                                                 |
+| `SECURE_CHANNEL_BODY_LIMIT`          | `64kb`                   | Outer JSON request body limit                                                     |
+| `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES` | `16384`                  | Decrypted plaintext limit in bytes                                                |
+| `CHALLENGE_LIMIT`                    | `10`                     | Challenge requests per tracked IP during the rate-limit window                    |
+| `MESSAGE_LIMIT`                      | `20`                     | Message requests per tracked IP during the rate-limit window                      |
+| `RATE_LIMIT_WINDOW_MS`               | `60000`                  | Shared rate-limit window                                                          |
+| `TRUST_PROXY`                        | None                     | Actual proxy addresses or subnets, such as `loopback` in a controlled environment |
 
-Rate-limiting parameters must also be configurable through environment variables. Initial suggested limits are 10 challenge requests per IP per minute and 20 message requests per IP per minute, adjusted for real workloads and NAT scenarios.
+Rate limits use Redis-backed named buckets and IPv6 `/64` aggregation. Tune them for real workloads and NAT scenarios rather than treating client-supplied device identifiers as trusted identities.
 
 Startup must fail when:
 
@@ -238,56 +242,47 @@ Startup must fail when:
 - A key is not an EC P-256 key.
 - A `kid` is duplicated or the active `kid` does not exist.
 - A TTL, message size limit, or rate-limiting parameter is outside its allowed range.
-- A production environment attempts to generate and silently use an ephemeral master key.
+  No environment silently generates and uses an ephemeral master key. Local key generation is always an explicit manual command.
 
 ## Local Development
 
 ### Prerequisites
 
-- Node.js 24 or later
+- Node.js 20.19 or later (including current Node.js releases)
 - pnpm 12 or later
-- Docker for local Redis and Testcontainers integration tests
+- Redis 8 through Docker, an external `REDIS_URL`, or a local `redis-server` executable
+- Docker is optional for e2e tests: Testcontainers is used when available, with an isolated local Redis process as the fallback
 
-### Current Starter Application
+### Install and Configure
 
-The base application currently supports:
+Copy the example environment file, generate a local key, and place the printed key settings in `.env`:
 
 ```bash
 pnpm install
-pnpm start:dev
-```
-
-Only the starter application route is available at this stage. The secure communication endpoints have not been implemented yet.
-
-### Complete Secure Channel (Planned)
-
-After the corresponding development steps are complete, the local workflow will be:
-
-```bash
-# Install dependencies
-pnpm install
-
-# Start local Redis
-docker compose up -d redis
-
-# Generate a local key and follow the command output to configure
-# an untracked environment file
+cp .env.example .env
 pnpm key:generate
-
-# Start the server
-pnpm start:dev
-
-# Run the Node.js reference client in another terminal
-pnpm client:exchange
 ```
 
-Stop local Redis:
+The key utility prints private key material to the terminal for local configuration only. Protect that output and never commit `.env`, private keys, certificates, or local logs.
+
+### Start Redis and the Application
+
+With Docker:
 
 ```bash
-docker compose down
+docker compose up -d redis
+pnpm start:dev
 ```
 
-Never commit generated private keys, `.env` files, certificates, or local logs to version control.
+Or point `REDIS_URL` at any reachable Redis 8 instance. To run the reference client in another terminal:
+
+```bash
+pnpm client:exchange "Hello over the secure channel"
+```
+
+The client accepts HTTP only for explicit loopback development URLs. Set `SECURE_CHANNEL_URL` when the server is not listening on `http://127.0.0.1:3000`.
+
+Stop Docker-managed Redis with `docker compose down`.
 
 ## Testing and Quality Checks
 
@@ -306,6 +301,12 @@ pnpm test:cov
 # End-to-end tests
 pnpm run test:e2e
 
+# Type checking
+pnpm typecheck
+
+# Format source, tests, client, and scripts
+pnpm format
+
 # Build
 pnpm build
 
@@ -313,9 +314,9 @@ pnpm build
 pnpm lint
 ```
 
-A `pnpm typecheck` script is planned. Formatting and linting will also be extended to cover `src`, `test`, `clients`, and `scripts`.
+Integration tests use Testcontainers when Docker is available. Without Docker they start an isolated local `redis-server`; set `E2E_REDIS_URL` to use an external Redis instance instead. All variants execute the same real Redis and Lua paths.
 
-Full validation after the secure channel is implemented:
+Full validation:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -326,7 +327,7 @@ pnpm run test:e2e
 pnpm build
 ```
 
-Integration tests must cover:
+Integration tests cover:
 
 - A complete bidirectional JWE exchange using the real Node.js client.
 - Sequential replay of the same JWE, with only the first request succeeding.
@@ -377,7 +378,7 @@ Emergency revocation may intentionally invalidate unconsumed challenges, but a r
 - Each application process reuses a single Redis client; never create a connection per request.
 - Redis security commands disable the offline queue to prevent non-idempotent commands from being sent again after reconnection.
 
-## Planned Project Layout
+## Project Layout
 
 ```text
 nest-secure-channel/
@@ -414,16 +415,3 @@ nest-secure-channel/
 ├── compose.yaml
 └── package.json
 ```
-
-## Implementation Order
-
-1. Establish dependencies, configuration validation, local Redis, and the key generation utility.
-2. Implement the Redis lifecycle, shared rate limiting, and server key ring.
-3. Implement challenge issuance, prechecks, and atomic Lua consumption.
-4. Implement JWE encoding and decoding, AAD, and one-time response keys.
-5. Connect the SecureChannel module and the single business execution path.
-6. Configure NodeAdapter, the HTTPS baseline, Helmet, and resource limits.
-7. Implement the Node.js reference client.
-8. Complete unit tests, real Redis tests, dual-instance concurrency tests, and all quality checks.
-
-Unit tests for each component are completed with their corresponding step rather than deferred until the end.
