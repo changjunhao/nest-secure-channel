@@ -39,7 +39,7 @@ Application-layer encryption can only increase the cost of packet capture, proto
 - pnpm
 - Vitest and Supertest
 
-### Runtime Dependencies
+### Key Dependencies
 
 | Dependency              | Purpose                                                         |
 | ----------------------- | --------------------------------------------------------------- |
@@ -222,7 +222,7 @@ The `.env.example` file contains configuration names and non-sensitive examples 
 | ------------------------------------ | ------------------------ | --------------------------------------------------------------------------------- |
 | `NODE_ENV`                           | `development`            | Runtime environment                                                               |
 | `PORT`                               | `3000`                   | HTTP listening port                                                               |
-| `REDIS_URL`                          | `redis://localhost:6379` | Redis connection URL                                                              |
+| `REDIS_URL`                          | `redis://127.0.0.1:6379` | Redis connection URL                                                              |
 | `SECURE_CHANNEL_PRIVATE_KEYS_JSON`   | None                     | Current and previous P-256 private JWK set                                        |
 | `SECURE_CHANNEL_ACTIVE_KID`          | None                     | Active key ID used for newly issued challenges                                    |
 | `SECURE_CHANNEL_AUDIENCE`            | `nest-secure-channel`    | Environment and purpose isolation identifier                                      |
@@ -242,7 +242,8 @@ Startup must fail when:
 - A key is not an EC P-256 key.
 - A `kid` is duplicated or the active `kid` does not exist.
 - A TTL, message size limit, or rate-limiting parameter is outside its allowed range.
-  No environment silently generates and uses an ephemeral master key. Local key generation is always an explicit manual command.
+
+No environment silently generates and uses an ephemeral master key. Local key generation is always an explicit manual command.
 
 ## Local Development
 
@@ -277,7 +278,7 @@ pnpm start:dev
 Or point `REDIS_URL` at any reachable Redis 8 instance. To run the reference client in another terminal:
 
 ```bash
-pnpm client:exchange "Hello over the secure channel"
+pnpm client:exchange -- "Hello over the secure channel"
 ```
 
 The client accepts HTTP only for explicit loopback development URLs. Set `SECURE_CHANNEL_URL` when the server is not listening on `http://127.0.0.1:3000`.
@@ -315,6 +316,8 @@ pnpm lint
 ```
 
 Integration tests use Testcontainers when Docker is available. Without Docker they start an isolated local `redis-server`; set `E2E_REDIS_URL` to use an external Redis instance instead. All variants execute the same real Redis and Lua paths.
+
+> **Warning**: e2e tests flush the selected Redis database. `E2E_REDIS_URL` must point only to a dedicated, isolated test instance, never to a development or production database.
 
 Full validation:
 
@@ -404,11 +407,13 @@ nest-secure-channel/
 │   │   ├── secure-channel.module.ts
 │   │   ├── secure-channel.schemas.ts
 │   │   ├── secure-channel.service.ts
-│   │   └── secure-channel.types.ts
+│   │   ├── secure-channel.types.ts
+│   │   └── secure-transport.guard.ts
 │   ├── app.module.ts
 │   └── main.ts
 ├── test/
 │   ├── helpers/
+│   ├── app.e2e-spec.ts
 │   ├── secure-channel.e2e-spec.ts
 │   └── secure-channel.multi-instance.e2e-spec.ts
 ├── .env.example

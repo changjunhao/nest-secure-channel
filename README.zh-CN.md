@@ -4,11 +4,11 @@
 
 项目用于验证和承载安全通信协议，不自研密码学算法，也不将客户端加密描述为绝对防抓包或绝对防爬方案。
 
-> **当前状态**：仓库处于初始化阶段，目前仅包含 NestJS 基础应用。本文同时记录首版目标架构和实施约定；标记为“规划”的依赖、配置、端点和脚本将随对应开发步骤落地。
+> **当前状态**：安全通道、Node.js 参考客户端、基于 Redis 的防重放机制以及单元和集成测试均已实现。下述命令和协议细节均对应当前仓库。
 
 ## 安全目标
 
-首版计划实现：
+当前版本已实现：
 
 - 使用 Flattened JWE 加密业务请求和成功响应。
 - 使用 `ECDH-ES`、`P-256` 和 `A256GCM`，由 `jose` 管理标准密码学细节。
@@ -39,7 +39,7 @@
 - pnpm
 - Vitest 与 Supertest
 
-### 规划依赖
+### 主要依赖
 
 | 依赖                    | 用途                                     |
 | ----------------------- | ---------------------------------------- |
@@ -54,7 +54,7 @@
 
 不引入 `node-rsa`、`crypto-js` 或自研 RSA/AES 拼接协议，也不在首版同时维护 HPKE 第二套实现。
 
-## 目标架构
+## 架构
 
 ```text
 Node.js 客户端                         NestJS 服务端
@@ -90,7 +90,7 @@ Node.js 客户端                         NestJS 服务端
       │ 使用当次响应私钥解密并核对上下文         │
 ```
 
-## 协议约定（规划）
+## 协议规范
 
 ### HTTP 端点
 
@@ -207,27 +207,31 @@ body/schema 预检
 | `400`     | `INVALID_ENCRYPTED_REQUEST`  | JWE、AAD 或上下文认证失败                    |
 | `400`     | `CHALLENGE_INVALID`          | challenge 不存在、过期、已消费或上下文不匹配 |
 | `413`     | 由 body parser 处理          | 请求体超过限制                               |
-| `429`     | 限流响应                     | challenge 或消息请求超过配额                 |
+| `429`     | `RATE_LIMITED`               | challenge 或消息请求超过配额                 |
 | `503`     | `SECURE_CHANNEL_UNAVAILABLE` | Redis 不可用或消费结果不确定                 |
+| `403`     | `HTTPS_REQUIRED`             | 生产环境请求未通过 HTTPS 到达                |
 
-## 配置约定（规划）
+## 配置
 
 `.env.example` 只提供配置名称和无敏感值示例。真实私钥通过本地未跟踪环境文件或部署平台 Secret 注入。
 
-| 环境变量                           | 默认值或示例             | 说明                                            |
-| ---------------------------------- | ------------------------ | ----------------------------------------------- |
-| `NODE_ENV`                         | `development`            | 运行环境                                        |
-| `PORT`                             | `3000`                   | HTTP 监听端口                                   |
-| `REDIS_URL`                        | `redis://localhost:6379` | Redis 连接地址                                  |
-| `SECURE_CHANNEL_PRIVATE_KEYS_JSON` | 无                       | 当前及上一代 P-256 私钥 JWK 集合                |
-| `SECURE_CHANNEL_ACTIVE_KID`        | 无                       | 新 challenge 使用的活动密钥 ID                  |
-| `SECURE_CHANNEL_AUDIENCE`          | `nest-secure-channel`    | 环境与用途隔离标识                              |
-| `SECURE_CHANNEL_CHALLENGE_TTL_MS`  | `60000`                  | challenge TTL，最大 `120000`                    |
-| `SECURE_CHANNEL_BODY_LIMIT`        | `64kb`                   | 外层 JSON 请求体上限                            |
-| `SECURE_CHANNEL_PLAINTEXT_LIMIT`   | `16kb`                   | 解密明文上限                                    |
-| `TRUST_PROXY`                      | 无                       | 实际代理地址或网段，例如受控环境使用 `loopback` |
+| 环境变量                             | 默认值或示例             | 说明                                             |
+| ------------------------------------ | ------------------------ | ------------------------------------------------ |
+| `NODE_ENV`                           | `development`            | 运行环境                                         |
+| `PORT`                               | `3000`                   | HTTP 监听端口                                    |
+| `REDIS_URL`                          | `redis://127.0.0.1:6379` | Redis 连接 地址                                  |
+| `SECURE_CHANNEL_PRIVATE_KEYS_JSON`   | 无                       | 当前及上一 代 P-256 私钥 JWK 集合                |
+| `SECURE_CHANNEL_ACTIVE_KID`          | 无                       | 新 challenge 使用的活动密钥 ID                   |
+| `SECURE_CHANNEL_AUDIENCE`            | `nest-secure-channel`    | 环境与用途 隔离标识                              |
+| `SECURE_CHANNEL_CHALLENGE_TTL_MS`    | `60000`                  | challenge TTL，最大 `120000`                     |
+| `SECURE_CHANNEL_BODY_LIMIT`          | `64kb`                   | 外层 JSON 请求体上限                             |
+| `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES` | `16384`                  | 解密明文字 节数上限                              |
+| `CHALLENGE_LIMIT`                    | `10`                     | 限流窗口内 每个被跟踪 IP 的 challenge 请求配额   |
+| `MESSAGE_LIMIT`                      | `20`                     | 限流窗口内 每个被跟踪 IP 的消息请求配额          |
+| `RATE_LIMIT_WINDOW_MS`               | `60000`                  | 共享限流窗 口                                    |
+| `TRUST_PROXY`                        | 无                       | 实际代理地 址或网段，例如受控环境使用 `loopback` |
 
-限流参数同样需要支持环境配置。初始建议为 challenge 每 IP 每分钟 10 次、messages 每 IP 每分钟 20 次，并根据真实业务和 NAT 场景调整。
+限流使用基于 Redis 的命名桶和 IPv6 `/64` 聚合。应根据真实负载和 NAT 场景调整配额，不要将客户端提供的设备标识视为可信身份。
 
 以下情况必须拒绝启动：
 
@@ -235,55 +239,48 @@ body/schema 预检
 - 密钥不是 EC P-256。
 - `kid` 重复或活动 `kid` 不存在。
 - TTL、报文上限或限流参数超出允许范围。
-- 生产环境试图自动生成并静默使用临时主密钥。
+
+任何环境都不会静默生成并使用临时主密钥；本地密钥始终通过显式手动命令生成。
 
 ## 本地开发
 
 ### 环境要求
 
-- Node.js 24 或更新版本
+- Node.js 20.19 或更新版本（包括当前 Node.js 版本）
 - pnpm 12 或更新版本
-- Docker：用于本地 Redis 和 Testcontainers 集成测试
+- Redis 8，可通过 Docker、外部 `REDIS_URL` 或本地 `redis-server` 提供
+- e2e 测试不强制要求 Docker：Docker 可用时使用 Testcontainers，否则回退到隔离的本地 Redis 进程
 
-### 当前初始化骨架
+### 安装与配置
 
-当前可执行基础应用命令：
+复制示例环境文件，生成本地密钥，并将命令输出的密钥配置写入 `.env`：
 
 ```bash
 pnpm install
-pnpm start:dev
-```
-
-此时仅提供初始化应用路由，安全通信端点尚未实现。
-
-### 完整安全通道（规划）
-
-对应开发步骤完成后，本地流程统一为：
-
-```bash
-# 安装依赖
-pnpm install
-
-# 启动本地 Redis
-docker compose up -d redis
-
-# 生成本地密钥并按命令输出配置到未跟踪的环境文件
+cp .env.example .env
 pnpm key:generate
-
-# 启动服务端
-pnpm start:dev
-
-# 在另一个终端运行 Node.js 参考客户端
-pnpm client:exchange
 ```
 
-停止本地 Redis：
+密钥工具会将私钥材料打印到终端，仅供本地配置使用。请保护该输出，切勿提交 `.env`、私钥、证书或本地日志。
+
+### 启动 Redis 和应用
+
+使用 Docker：
 
 ```bash
-docker compose down
+docker compose up -d redis
+pnpm start:dev
 ```
 
-不要将生成的私钥、`.env`、证书或本地日志提交到版本库。
+也可以将 `REDIS_URL` 指向任意可访问的 Redis 8 实例。在另一个终端运行参考客户端：
+
+```bash
+pnpm client:exchange -- "Hello over the secure channel"
+```
+
+客户端仅对显式指定的回环开发 URL 允许 HTTP。服务端未监听 `http://127.0.0.1:3000` 时，请设置 `SECURE_CHANNEL_URL`。
+
+使用 `docker compose down` 停止由 Docker 管理的 Redis。
 
 ## 测试与质量检查
 
@@ -302,6 +299,12 @@ pnpm test:cov
 # e2e 测试
 pnpm run test:e2e
 
+# 类型检查
+pnpm typecheck
+
+# 格式化源码、测试、客户端和脚本
+pnpm format
+
 # 构建
 pnpm build
 
@@ -309,9 +312,11 @@ pnpm build
 pnpm lint
 ```
 
-计划补充 `pnpm typecheck`，并将格式化和 lint 范围扩展到 `src`、`test`、`clients` 和 `scripts`。
+集成测试在 Docker 可用时使用 Testcontainers；没有 Docker 时启动隔离的本地 `redis-server`。也可设置 `E2E_REDIS_URL` 使用外部 Redis 实例。所有方式都执行相同的真实 Redis 和 Lua 路径。
 
-安全通信实现后的完整验证：
+> **注意**：e2e 测试会清空所选 Redis 数据库。`E2E_REDIS_URL` 只能指向专用的隔离测试实例，绝不能指向开发或生产数据库。
+
+完整验证：
 
 ```bash
 pnpm install --frozen-lockfile
@@ -322,7 +327,7 @@ pnpm run test:e2e
 pnpm build
 ```
 
-集成测试必须覆盖：
+集成测试覆盖：
 
 - 使用真实 Node.js 客户端完成双向 JWE 交换。
 - 相同 JWE 顺序重放只有第一次成功。
@@ -373,7 +378,7 @@ NestJS 应用端口不得绕过代理直接暴露公网。`NodeAdapter` 的 `tru
 - 每个应用进程复用同一个 Redis 客户端，禁止每请求创建连接。
 - Redis 安全命令禁用 offline queue，避免故障恢复后重复发送非幂等命令。
 
-## 规划目录
+## 项目结构
 
 ```text
 nest-secure-channel/
@@ -399,27 +404,16 @@ nest-secure-channel/
 │   │   ├── secure-channel.module.ts
 │   │   ├── secure-channel.schemas.ts
 │   │   ├── secure-channel.service.ts
-│   │   └── secure-channel.types.ts
+│   │   ├── secure-channel.types.ts
+│   │   └── secure-transport.guard.ts
 │   ├── app.module.ts
 │   └── main.ts
 ├── test/
 │   ├── helpers/
+│   ├── app.e2e-spec.ts
 │   ├── secure-channel.e2e-spec.ts
 │   └── secure-channel.multi-instance.e2e-spec.ts
 ├── .env.example
 ├── compose.yaml
 └── package.json
 ```
-
-## 实施顺序
-
-1. 建立依赖、配置校验、本地 Redis 和密钥生成工具。
-2. 实现 Redis 生命周期、共享限流和服务端密钥环。
-3. 实现 challenge 签发、预检和 Lua 原子消费。
-4. 实现 JWE 编解码、AAD 和一次性响应密钥。
-5. 串联 SecureChannel 模块及唯一业务执行路径。
-6. 配置 NodeAdapter、HTTPS 基线、Helmet 和资源上限。
-7. 实现 Node.js 参考客户端。
-8. 完成单元测试、真实 Redis 测试、双实例并发测试和完整质量检查。
-
-各组件的单元测试随对应步骤完成，不在最后统一补写。
