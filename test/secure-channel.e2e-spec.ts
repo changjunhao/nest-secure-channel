@@ -130,6 +130,29 @@ describe('Secure channel (e2e)', () => {
     expect((await postEnvelope(context.url, envelope)).status).toBe(200);
   });
 
+  it('returns a stable problem response for an invalid envelope', async () => {
+    const context = await boot();
+    const response = await fetch(`${context.url}/v1/secure-channel/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.headers.get('content-type')).toContain(
+      'application/problem+json',
+    );
+    expect((await response.json()).code).toBe('INVALID_ENVELOPE');
+  });
+
+  it('requires HTTPS for secure channel routes in production', async () => {
+    const context = await boot({ NODE_ENV: 'production' });
+    const response = await fetch(`${context.url}/v1/secure-channel/keys`);
+
+    expect(response.status).toBe(403);
+    expect((await response.json()).code).toBe('HTTPS_REQUIRED');
+  });
+
   it('expires challenges using the Redis TTL', async () => {
     const context = await boot({ SECURE_CHANNEL_CHALLENGE_TTL_MS: '1000' });
     const { envelope } = await prepareRequest(context.url);
