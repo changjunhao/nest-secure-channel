@@ -1,30 +1,30 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
-import { NodeAdapter } from '@nestjs/platform-node';
 import request from 'supertest';
-import { App } from 'supertest/types.js';
-import { AppModule } from './../src/app.module.js';
+import { afterAll, beforeAll, describe, it } from 'vitest';
+import { startTestRedis, TestRedis } from './helpers/redis-container.js';
+import { startTestApp } from './helpers/secure-channel-app.js';
+import {
+  generateTestKey,
+  TestKey,
+} from './helpers/secure-channel-test-keys.js';
 
 describe('AppController (e2e)', () => {
-  let app: INestApplication<App>;
+  let redis: TestRedis;
+  let key: TestKey;
+  let context: Awaited<ReturnType<typeof startTestApp>> | undefined;
 
-  beforeEach(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
-
-    app = moduleFixture.createNestApplication(new NodeAdapter());
-    await app.init();
+  beforeAll(async () => {
+    redis = await startTestRedis();
+    key = await generateTestKey();
+    context = await startTestApp({ redisUrl: redis.url, key });
   });
 
-  it('/ (GET)', () => {
-    return request(app.getHttpServer())
-      .get('/')
-      .expect(200)
-      .expect('Hello World!');
+  afterAll(async () => {
+    if (context) await context.app.close();
+    if (redis) await redis.stop();
   });
 
-  afterEach(async () => {
-    await app.close();
+  it('/ (GET)', async () => {
+    if (!context) throw new Error('Test application did not start');
+    await request(context.url).get('/').expect(200).expect('Hello World!');
   });
 });
