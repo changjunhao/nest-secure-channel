@@ -25,11 +25,10 @@ export const loginResponseSchema = z
   })
   .strict();
 
-/** 创建订单使用独立幂等键，金额以最小货币单位表示，避免浮点误差。/ Order creation uses a separate idempotency key and minor currency units to avoid floating-point errors. */
+/** 创建订单使用独立幂等键，金额以最小货币单位表示，避免浮点误差；访问令牌由 Authorization 头承载，不在明文请求体中传输。/ Order creation uses a separate idempotency key and minor currency units to avoid floating-point errors; the access token travels in the Authorization header rather than the plaintext body. */
 export const createOrderRequestSchema = z
   .object({
     action: z.literal('create-order'),
-    accessToken: z.base64url().length(43),
     idempotencyKey: z.uuid(),
     amount: z.number().int().positive().max(100_000_000),
     currency: z.enum(['CNY', 'USD']),

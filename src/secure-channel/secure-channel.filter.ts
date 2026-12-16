@@ -43,13 +43,15 @@ export class SecureChannelFilter implements ExceptionFilter {
       responseCode ??
       (status === HttpStatus.TOO_MANY_REQUESTS
         ? 'RATE_LIMITED'
-        : status === HttpStatus.BAD_REQUEST
-          ? 'INVALID_ENVELOPE'
-          : status === HttpStatus.SERVICE_UNAVAILABLE
-            ? 'SECURE_CHANNEL_UNAVAILABLE'
-            : status === HttpStatus.FORBIDDEN
-              ? 'HTTPS_REQUIRED'
-              : 'INTERNAL_ERROR');
+        : status === HttpStatus.UNAUTHORIZED
+          ? 'SIGNATURE_INVALID'
+          : status === HttpStatus.BAD_REQUEST
+            ? 'INVALID_ENVELOPE'
+            : status === HttpStatus.SERVICE_UNAVAILABLE
+              ? 'SECURE_CHANNEL_UNAVAILABLE'
+              : status === HttpStatus.FORBIDDEN
+                ? 'HTTPS_REQUIRED'
+                : 'INTERNAL_ERROR');
 
     // 此 requestId 是服务端新生成的错误追踪标识，不是客户端 envelope 中经 AAD 绑定的 requestId。
     // This requestId is a fresh server-side error identifier, not the AAD-bound requestId from the client envelope.

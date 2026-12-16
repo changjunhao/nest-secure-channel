@@ -1,7 +1,7 @@
 {
   "name": "nest-secure-channel",
   "version": "0.0.1",
-  "description": "Authenticated JWE messaging with distributed replay protection",
+  "description": "Tiered signed and encrypted request channel with plaintext responses and distributed replay protection",
   "author": "",
   "private": true,
   "license": "UNLICENSED",

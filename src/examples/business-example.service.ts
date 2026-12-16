@@ -43,17 +43,18 @@ export class BusinessExampleService {
   private readonly orders = new Map<string, StoredOrder>();
 
   /**
-   * 按 action 分发已认证明文。
-   * Dispatch authenticated plaintext by action.
+   * 按 action 分发已认证明文；创建订单时令牌由 Authorization 头单独传入，不在明文请求体中。
+   * Dispatch authenticated plaintext by action; for orders, the token comes separately from the Authorization header rather than the plaintext body.
    * @param payload 已通过严格 Schema 校验的业务请求。/ Business request that has passed strict schema validation.
-   * @returns 将由安全通道加密的业务响应。/ Business response to be encrypted by the secure channel.
+   * @param accessToken 受保护的 Bearer 会话令牌。/ Protected Bearer session token.
+   * @returns 明文业务响应。/ Plaintext business response.
    */
-  handle(payload: BusinessPayload): BusinessResponse {
+  handle(payload: BusinessPayload, accessToken?: string): BusinessResponse {
     switch (payload.action) {
       case 'login':
         return this.login(payload);
       case 'create-order':
-        return this.createOrder(payload);
+        return this.createOrder(payload, accessToken);
     }
   }
 
@@ -80,10 +81,15 @@ export class BusinessExampleService {
   }
 
   /** 验证会话后创建订单；重复幂等键必须对应相同金额和币种，否则返回冲突。/ Validate the session before creating an order; a repeated key with different amount or currency conflicts. */
-  private createOrder(request: CreateOrderRequest): CreateOrderResponse {
-    const session = this.sessions.get(request.accessToken);
+  private createOrder(
+    request: CreateOrderRequest,
+    accessToken?: string,
+  ): CreateOrderResponse {
+    const session = accessToken ? this.sessions.get(accessToken) : undefined;
     if (!session || session.expiresAt <= Date.now()) {
-      this.sessions.delete(request.accessToken);
+      if (accessToken) {
+        this.sessions.delete(accessToken);
+      }
       throw new UnauthorizedException({
         code: 'INVALID_ACCESS_TOKEN',
         message: 'Access token is invalid or expired',

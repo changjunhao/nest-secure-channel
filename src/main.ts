@@ -24,9 +24,12 @@ async function bootstrap() {
   const trustProxy = process.env.TRUST_PROXY?.split(',')
     .map((value) => value.trim())
     .filter(Boolean);
+  // rawBody: true 让 NodeAdapter 保留原始 JSON 字节到 req.rawBody，签名校验必须基于发送的原始字节。
+  // rawBody: true keeps the original JSON bytes on req.rawBody; signature verification must cover the exact bytes sent.
   const app = await NestFactory.create<NestNodeApplication>(
     AppModule,
     new NodeAdapter({ trustProxy }),
+    { rawBody: true },
   );
   // 限制 JSON 请求体大小，防止过大的输入在进入控制器前消耗过多内存。
   // Limit JSON bodies before they reach controllers to reduce memory pressure from oversized input.

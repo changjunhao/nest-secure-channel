@@ -3,58 +3,47 @@
  * Purpose: Define protocol constants and TypeScript data contracts shared by the client, server, and tests.
  * 运行位置：类型仅在编译期存在；常量会被服务端和 Node.js 客户端在运行时使用。
  * Runtime: Types exist at compile time; constants are used at runtime by the server and Node.js client.
- * 阅读导航：运行时输入校验见 secure-channel.schemas.ts，AAD 组装见 crypto/request-context.ts。
- * Reading path: See secure-channel.schemas.ts for runtime validation and crypto/request-context.ts for AAD construction.
+ * 阅读导航：运行时输入校验见 secure-channel.schemas.ts，签名串组装见 signing/signature.ts。
+ * Reading path: See secure-channel.schemas.ts for runtime validation and signing/signature.ts for canonical signature assembly.
  */
+import type { JSONWebKeySet } from 'jose';
 import type {
   BusinessPayload,
   BusinessResponse,
 } from '../examples/business-example.schemas.js';
 
 /**
- * 安全通道线协议版本及消息端点。修改这些值会改变客户端与服务端必须共同遵守的协议。
- * Wire-protocol version and message endpoint for the secure channel. Changing them changes the contract shared by clients and servers.
+ * 安全通道线协议版本。修改会改变客户端与服务端必须共同遵守的协议。
+ * Wire-protocol version for the secure channel. Changing it changes the contract shared by clients and servers.
  */
-export const SECURE_CHANNEL_PROTOCOL_VERSION = 1;
-export const SECURE_CHANNEL_MESSAGE_METHOD = 'POST';
-export const SECURE_CHANNEL_MESSAGE_PATH = '/v1/secure-channel/messages';
+export const SECURE_CHANNEL_PROTOCOL_VERSION = 2;
 
-/**
- * 服务端为 challenge 保存的上下文，用来确保加密请求只能用于签发时指定的密钥、audience、方法和路径。
- * Server-side context stored for a challenge, ensuring an encrypted request is used only with the key, audience, method, and path assigned at issuance.
- * issuedAt 和 expiresAt 均为 Unix 毫秒时间戳。/ issuedAt and expiresAt are Unix timestamps in milliseconds.
- */
-export interface ChallengeRecord {
+/** 请求保护档位：公开、默认明文加签名、敏感接口仅请求体加密。/ Request tiers: public, default plaintext with signature, and request-body-only encryption for sensitive endpoints. */
+export type ChannelTier = 'public' | 'signed' | 'encrypted';
+
+/** 验签通过后挂到请求上的已认证上下文。/ Authenticated context attached to the request after signature verification. */
+export interface VerifiedChannelContext {
   kid: string;
-  audience: string;
-  method: typeof SECURE_CHANNEL_MESSAGE_METHOD;
-  path: typeof SECURE_CHANNEL_MESSAGE_PATH;
-  issuedAt: number;
-  expiresAt: number;
-}
-
-/**
- * 从存储读取的完整 challenge：key 定位 Redis 记录，raw 保留原始字符串供原子比较删除，record 是校验后的业务数据。
- * A complete challenge read from storage: key locates the Redis record, raw preserves the original string for atomic compare-and-delete, and record contains validated data.
- */
-export interface StoredChallenge {
-  key: string;
-  raw: string;
-  record: ChallengeRecord;
-}
-
-/**
- * 发给客户端的 challenge。nonce 是一次性随机数，kid 指定服务端密钥，alg/enc 告知客户端允许使用的 JWE 算法。
- * Challenge issued to a client. nonce is a single-use random value, kid selects the server key, and alg/enc specify the permitted JWE algorithms.
- * expiresAt 为 Unix 毫秒时间戳。/ expiresAt is a Unix timestamp in milliseconds.
- */
-export interface ChallengeResponse {
+  timestamp: number;
   nonce: string;
-  expiresAt: number;
+  method: string;
+  target: string;
+  tier: Exclude<ChannelTier, 'public'>;
+}
+
+/** 签名密钥环的配置条目；secret 为 Base64URL 编码的至少 32 字节密钥。/ Signing key ring entry; secret is a Base64URL-encoded key of at least 32 bytes. */
+export interface SignatureKeyRingEntry {
   kid: string;
+  secret: string;
+}
+
+/** 公开发现文档：客户端据此选择服务端加密公钥、签名密钥与 audience。/ Public discovery document used by clients to choose the server encryption key, signing key, and audience. */
+export interface ChannelDiscovery {
+  keys: JSONWebKeySet['keys'];
+  activeKid: string;
+  signingKids: string[];
   audience: string;
-  alg: 'ECDH-ES';
-  enc: 'A256GCM';
+  signatureVersion: number;
 }
 
 /**
@@ -77,5 +66,5 @@ export interface MessageReceipt {
 /** 安全通道支持的原消息或业务明文。/ Original message or business plaintext supported by the secure channel. */
 export type SecurePayload = MessagePayload | BusinessPayload;
 
-/** 安全通道加密返回的原回执或业务响应。/ Original receipt or business response returned in an encrypted response. */
+/** 安全通道返回的明文回执或业务响应。/ Plaintext receipt or business response returned by the secure channel. */
 export type SecureResponse = MessageReceipt | BusinessResponse;

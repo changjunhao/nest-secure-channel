@@ -1,32 +1,32 @@
 # nest-secure-channel
 
-A NestJS-based secure communication channel designed to provide standard JWE request and response encryption, cross-instance one-time nonce replay protection, and shared rate limiting on top of HTTPS.
+A NestJS request-security layer that defaults to **plaintext JSON + HMAC-SHA256 request-header signatures**, encrypts only the request bodies of explicitly marked sensitive endpoints, and always returns plaintext responses. On top of HTTPS it adds cross-instance replay protection, shared rate limiting, and a Node.js reference client.
 
-The project is intended to validate and host a secure communication protocol. It does not invent custom cryptographic algorithms or present client-side encryption as absolute protection against packet capture or scraping.
+The project validates and hosts a communication protocol. It does not invent custom cryptographic algorithms and does not present application-layer signing or encryption as absolute protection against packet capture or scraping.
 
-> **Current status**: The secure channel, Node.js reference client, login and order-creation business examples, Redis-backed replay protection, and unit/integration test suites are implemented. The commands and protocol details below describe the current repository.
+> **Current status**: Protocol v2 is implemented: tiered signed/encrypted requests, plaintext responses, shared Redis nonce replay protection, shared rate limiting, Node.js reference client, login/order business examples, and unit/e2e test suites. The commands and protocol details below describe the current repository.
 
 ## Security Goals
 
 The current release:
 
-- Encrypt application requests and successful responses using Flattened JWE.
-- Use `ECDH-ES`, `P-256`, and `A256GCM`, with `jose` handling the standard cryptographic details.
-- Manage short-lived challenges with Redis TTLs and consume one-time nonces through an atomic Lua compare-and-delete operation.
-- Bind the nonce, request ID, HTTP method, path, audience, and key thumbprints to the JWE AAD.
-- Ensure that the same encrypted request reaches the business logic at most once in both single-instance and multi-instance deployments.
-- Use shared Redis-backed rate limiting for challenge issuance and message submission.
-- Provide a Node.js reference client and integration tests against a real Redis instance.
+- Default tier (`signed`): plaintext JSON requests signed with HMAC-SHA256 over method, raw target, audience, kid, timestamp, nonce, and raw-body digest.
+- Sensitive tier (`encrypted`): request body encrypted as Flattened JWE (`ECDH-ES`, `P-256`, `A256GCM`) for endpoints such as login; still requires valid signature headers.
+- Responses: always plaintext JSON (`Cache-Control: no-store` on protected routes); no response encryption or one-time response key pairs.
+- Replay protection: timestamp window plus client nonce consumed once through Redis `SET NX PX`; nonce TTL is derived as `2 × tolerance`; works across instances.
+- Public discovery endpoint (`/v1/secure-channel/keys`) for server public keys, active encryption kid, accepted signing kids, audience, and signature version.
+- Shared Redis-backed rate limiting with separate `signed` and `sealed` buckets.
+- Node.js reference client and integration tests against a real Redis instance.
 
 ## Security Boundaries
 
-Application-layer encryption can only increase the cost of packet capture, protocol reverse engineering, and automated scraping. It does not change the fact that the client must handle plaintext data.
+Application-layer signatures and encryption only raise the cost of packet capture, replay, protocol reverse engineering, and automated scripting. They do not change the fact that the client handles plaintext.
 
-- HTTPS authenticates the server and protects network transport; JWE is not a replacement for TLS.
-- Anyone who controls the client runtime can still read data before encryption or after decryption, modify the code, or hook client functions.
-- Scrapers can execute the normal client workflow, so replay protection is not equivalent to scraping prevention.
-- JWE does not provide client authentication. Real applications still require authentication, authorization, quotas, and behavioral risk controls.
-- Encryption does not hide traffic metadata such as IP addresses, timing, routes, or message sizes.
+- HTTPS authenticates the server and protects transport; application-layer signing or JWE is not a replacement for TLS.
+- The `signed` tier does **not** hide request or response bodies: TLS termination layers, proxies, logs, and browser DevTools can read them. The `encrypted` tier only hides the request body.
+- Secrets embedded in a client (browser bundle, mobile app, shared HMAC key) can be extracted. Signing is **not** client authentication; real authorization still requires Bearer/session credentials, quotas, and behavioral risk controls. Never use signature verification as authorization.
+- Replay protection stops captured requests from being replayed and tampered requests from passing, but scrapers can run the normal client workflow. Rate limits, authentication, and risk controls remain the primary anti-abuse tools.
+- Neither signing nor encryption hides traffic metadata such as IP addresses, timing, routes, or message sizes.
 - Login and orders are demonstrations using fixed credentials and process memory, not a production authentication system or cross-instance business idempotency guarantee.
 
 ## Technology Stack
@@ -41,209 +41,202 @@ Application-layer encryption can only increase the cost of packet capture, proto
 
 ### Key Dependencies
 
-| Dependency              | Purpose                                                         |
-| ----------------------- | --------------------------------------------------------------- |
-| `jose 6.x`              | Flattened JWE, JWK, JWKS, and JWK thumbprints                   |
-| `redis 6.x`             | Challenge storage, atomic consumption, and shared rate limiting |
-| `@nestjs/config`        | Environment configuration loading                               |
-| `zod 4.x`               | Environment, envelope, and application payload validation       |
-| `@nestjs/throttler`     | Route-level rate-limiting lifecycle                             |
-| `helmet`                | Baseline HTTP security headers                                  |
-| `tsx`                   | Local TypeScript client and key utility execution               |
-| `@testcontainers/redis` | Integration tests against a real Redis instance                 |
+| Dependency              | Purpose                                                            |
+| ----------------------- | ------------------------------------------------------------------ |
+| `jose 6.x`              | Flattened JWE, JWK, JWKS, JWK thumbprints                          |
+| `redis 6.x`             | Nonce replay storage, atomic `SET NX PX`, and shared rate limiting |
+| `@nestjs/config`        | Environment configuration loading                                  |
+| `zod 4.x`               | Environment, signature-header, JWE, and payload validation         |
+| `@nestjs/throttler`     | Route-level rate-limiting lifecycle                                |
+| `helmet`                | Baseline HTTP security headers                                     |
+| `tsx`                   | Local TypeScript client and key utility execution                  |
+| `@testcontainers/redis` | Integration tests against a real Redis instance                    |
 
-The project does not introduce `node-rsa`, `crypto-js`, or a custom RSA/AES construction. It does not maintain a second HPKE implementation in parallel.
+The project does not introduce `node-rsa`, `crypto-js`, or a custom RSA/AES construction. HMAC and SHA-256 use `node:crypto`.
 
 ## Architecture
 
 ```text
-Node.js Client                         NestJS Server
-      │                                      │
-      │  GET /v1/secure-channel/keys          │
-      │──────────────────────────────────────>│
-      │             Public JWKS                │
-      │<──────────────────────────────────────│
-      │                                      │
-      │  POST /v1/secure-channel/challenges   │
-      │──────────────────────────────────────>│
-      │                        Redis SET NX PX │
-      │                                      │
-      │       nonce, expiresAt, kid            │
-      │<──────────────────────────────────────│
-      │                                      │
-      │ Generate request ID and one-time       │
-      │ response key pair                      │
-      │ Build AAD and create request JWE       │
-      │                                      │
-      │  POST /v1/secure-channel/messages     │
-      │──────────────────────────────────────>│
-      │                                      │
-      │         Challenge precheck             │
-      │         Authenticated JWE decryption   │
-      │         AAD and payload validation     │
-      │         Atomic Redis Lua nonce use     │
-      │         Execute business logic once    │
-      │         Encrypt response with          │
-      │         the response public key        │
-      │                                      │
-      │              Response Flattened JWE    │
-      │<──────────────────────────────────────│
-      │                                      │
-      │ Decrypt with the response private key  │
-      │ and verify the response context        │
+Node.js Client                                   NestJS Server
+      │                                                │
+      │  GET /v1/secure-channel/keys (optional cache)   │
+      │───────────────────────────────────────────────>│
+      │  discovery: keys, activeKid, signingKids,       │
+      │             audience, signatureVersion          │
+      │<───────────────────────────────────────────────│
+      │                                                │
+      │  POST /v1/examples/orders  (signed tier)        │
+      │  x-sc-kid / x-sc-timestamp / x-sc-nonce /       │
+      │  x-sc-signature    +    plaintext JSON body     │
+      │───────────────────────────────────────────────>│
+      │              SecureTransportGuard (HTTPS)       │
+      │              ThrottlerGuard (signed bucket)     │
+      │              ChannelSecurityGuard:              │
+      │                verify signature (no Redis)      │
+      │                consume nonce (SET NX PX)        │
+      │                business handler                 │
+      │<───────────────────────────────────────────────│
+      │                 plaintext JSON response         │
+      │                                                │
+      │  POST /v1/examples/login  (encrypted tier)      │
+      │  signature headers  +  Flattened JWE body       │
+      │───────────────────────────────────────────────>│
+      │              verify signature                   │
+      │              JWE decrypt + payload schema       │
+      │              consume nonce (SET NX PX)          │
+      │              business handler                   │
+      │<───────────────────────────────────────────────│
+      │                 plaintext JSON response         │
 ```
 
 ## Protocol Specification
 
 ### HTTP Endpoints
 
-| Method | Path                            | Description                                                                             |
-| ------ | ------------------------------- | --------------------------------------------------------------------------------------- |
-| `GET`  | `/v1/secure-channel/keys`       | Return the public JWKS for keys that are still accepted; short-lived caching is allowed |
-| `POST` | `/v1/secure-channel/challenges` | Create a short-lived one-time challenge; responses must not be cached                   |
-| `POST` | `/v1/secure-channel/messages`   | Submit an encrypted envelope; successful responses contain a new Flattened JWE          |
+| Method | Path                      | Tier       | Description                                                                    |
+| ------ | ------------------------- | ---------- | ------------------------------------------------------------------------------ |
+| `GET`  | `/v1/secure-channel/keys` | `public`   | Discovery: public keys, `activeKid`, `signingKids`, `audience`, signature version |
+| `POST` | `/v1/examples/login`      | `encrypted`| Sensitive example: JWE request body, plaintext login response                  |
+| `POST` | `/v1/examples/orders`     | `signed`   | Order example: plaintext body + Bearer token in `Authorization`                 |
+| `POST` | `/v1/examples/messages`   | `signed`   | Message receipt example: plaintext request and response                         |
+| `GET`  | `/v1/examples/catalog`    | `signed`   | Signed GET example with empty-body digest                                       |
 
-Challenges use `POST` because issuance creates a stateful Redis record. The initial message route is fixed and does not accept query parameters, avoiding URL normalization differences.
+Discovery response fields:
 
-### Random Values and Expiration
+- `keys`: public JWKS entries for request-body encryption (never contains private fields such as `d`).
+- `activeKid`: server encryption key ID used for new encrypted requests.
+- `signingKids`: currently accepted HMAC signing key IDs (secrets are never published).
+- `audience` and `signatureVersion`.
 
-- The nonce is a 32-byte random value generated by `node:crypto` and encoded with Base64URL.
-- Redis keys use the SHA-256 digest of the nonce rather than the plaintext nonce.
-- The request ID is a client-generated random value of at least 16 bytes, encoded with Base64URL.
-- The default challenge TTL is 60 seconds, with a configurable maximum of 120 seconds. Redis TTL is authoritative, and challenges cannot be renewed.
-- The nonce is used only for replay protection and must never be used as an AES-GCM IV.
-- CEKs, ephemeral ECDH keys, and IVs are all generated by `jose`.
+### Tiers and Route Decorators
 
-### Request Envelope
+| Tier        | Request body                            | Typical use                                                   |
+| ----------- | --------------------------------------- | ------------------------------------------------------------- |
+| `signed`    | Plaintext JSON + four signature headers | Default for most business APIs; credentials go in `Authorization` |
+| `encrypted` | Flattened JWE + four signature headers  | Login passwords, payment data, identity numbers, secrets      |
+| `public`    | Plaintext, no signature                 | `GET /` and discovery endpoint                                |
 
-The outer JSON object contains exactly:
+Decorators `@SignedChannel()`, `@EncryptedChannel()`, and `@PublicChannel()` set tier metadata and bind `SecureTransportGuard`, `ThrottlerGuard`, and `ChannelSecurityGuard` (or only `SecureTransportGuard` for public). A route without tier metadata guarded by `ChannelSecurityGuard` defaults to `signed` (fail-closed).
 
-| Field         | Description                                                            |
-| ------------- | ---------------------------------------------------------------------- |
-| `nonce`       | The one-time nonce issued by the server                                |
-| `requestId`   | The random ID generated by the client for this request                 |
-| `responseKey` | The P-256 response public JWK generated by the client for this request |
-| `jwe`         | The Flattened JWE JSON encrypted with the server public key            |
+Because channel decorators bind guards, apply **exactly one** channel decorator per route: at class level when every route shares a tier, otherwise at method level. Do not stack a class-level decorator with method-level overrides, or NestJS will run the guard chain twice (duplicating signing work and rate-limit counts).
 
-The `responseKey` must contain public fields only. Its private key remains in the memory of the current client invocation and is never written to disk, cookies, or persistent storage.
+Rate limiting uses named buckets `signed` (`SIGNED_LIMIT`, default 60) and `sealed` (`SEALED_LIMIT`, default 20) over `RATE_LIMIT_WINDOW_MS`, with IPv6 `/64` aggregation. Signing failures and replay attempts still count against the rate limit.
 
-The request JWE protected header contains exactly:
+### Signature Headers (fixed four)
 
-- `alg=ECDH-ES`
-- `enc=A256GCM`
-- The server `kid`
-- The protocol version
+| Header          | Format                                                        |
+| --------------- | ------------------------------------------------------------- |
+| `x-sc-kid`      | Signing key id, `[A-Za-z0-9_-]{1,64}`                         |
+| `x-sc-timestamp`| 13-digit Unix milliseconds (`Date.now()`)                     |
+| `x-sc-nonce`    | 16 random bytes, Base64URL (22 characters)                    |
+| `x-sc-signature`| HMAC-SHA256, Base64URL (43 characters)                       |
 
-JWE compression, unknown `crit` headers, unprotected application headers, and multi-recipient forms are forbidden.
+The request target includes method and path/query and is not canonicalized; there is no request ID because responses are no longer encrypted.
 
-### Request AAD
+### Canonical Signature Base
 
-The request AAD is the UTF-8 JSON encoding of the following fixed-order array:
-
-```text
-[
-  'nest-secure-channel/request',
-  1,
-  audience,
-  nonce,
-  requestId,
-  'POST',
-  '/v1/secure-channel/messages',
-  serverKid,
-  responseKeyThumbprint
-]
-```
-
-The server reconstructs the expected AAD from the challenge record, actual route, and envelope. After authenticated JWE decryption, it must compare the returned `additionalAuthenticatedData` byte-for-byte with the expected value before validating the plaintext schema.
-
-Before decryption, outer envelope fields are used only for candidate key lookup and inexpensive prechecks. They are not treated as trusted data.
-
-### Response Encryption
-
-The ephemeral `epk` generated inside the request JWE cannot be reused to encrypt the response because the client does not possess the private key corresponding to that internal ephemeral key.
-
-Instead, the server performs an independent `ECDH-ES + A256GCM` encryption using the one-time `responseKey` bound to the request through AAD. The response AAD is:
+The canonical base is the UTF-8 JSON encoding of this fixed-order array:
 
 ```text
 [
-  'nest-secure-channel/response',
+  'nest-secure-channel/signature',
   1,
   audience,
+  kid,
+  timestamp,          // decimal string
   nonce,
-  requestId,
-  'POST',
-  '/v1/secure-channel/messages'
+  method,             // uppercase HTTP method
+  target,             // raw request-target: pathname + search, no canonicalization
+  bodyDigest          // base64url(sha256(rawBodyBytes)); empty body uses sha256(empty)
 ]
 ```
 
-The client decrypts the response with the private response key for that invocation and verifies the algorithm, AAD, nonce, and request ID. Requests and responses do not reuse CEKs or IVs, and no custom key derivation rules are introduced.
+- `target`: client uses `url.pathname + url.search`; server uses `req.originalUrl` (raw request target, not decoded or stripped).
+- `bodyDigest`: computed over the exact bytes sent/received. The client signs the buffer/string it sends; the server uses `req.rawBody`, never a re-serialized parsed JSON body.
+- Signature: `HMAC-SHA256(secret, canonical)` encoded as Base64URL, compared with `crypto.timingSafeEqual` (mismatched lengths fail immediately).
+- Field order, domain separator, and version belong to the wire protocol; changing them requires upgrading both server and clients.
 
-### Replay Protection Pipeline
+### Verification Order and Replay Protection
 
-Message processing must follow this single sequence:
+The single verification pipeline in `ChannelSecurityGuard`:
 
 ```text
-Body/schema precheck
-  → Challenge precheck
-  → Authenticated JWE decryption
-  → AAD and payload validation
-  → Atomic Redis Lua nonce consumption
-  → Business logic executed at most once
-  → New response JWE
+Parse signature headers (shape/size checks)
+  → timestamp window check (|now - timestamp| <= tolerance; no Redis)
+  → look up signing secret by kid
+  → compute body digest + canonical base + HMAC, constant-time compare
+  → encrypted tier only: JWE decrypt + plaintext schema validation
+  → Redis SET NX PX nonce consume (atomic first-writer-wins)
+  → business handler (once)
 ```
 
-Key constraints:
+Invariants:
 
-- Invalid ciphertext, incorrect AAD, or an invalid payload does not consume the challenge.
-- Only the instance that successfully consumes the nonce atomically may execute the business operation.
-- The nonce is consumed before business side effects and is never restored after a business failure.
-- Redis failures or uncertain consumption outcomes return `503`; there is no in-memory fallback and no blind retry.
-- Real business operations with side effects require a separate idempotency key. A one-time nonce is not a long-term idempotency mechanism.
+- Failed verification never decrypts; failed decryption never consumes; requests failing any check never touch Redis.
+- Nonce consumption happens before business side effects and is not rolled back when business logic fails.
+- Invalid requests cannot consume another request's nonce.
+- Real side-effecting operations still need a separate idempotency key; a one-time nonce is not a long-term idempotency mechanism.
+
+Replay details:
+
+- `SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS`: default `60000` (range 5000–120000).
+- Nonce TTL is derived as `2 × tolerance` (covers the entire freshness window); there is no separate TTL setting to misconfigure.
+- Redis key: `secure-channel:nonce:{audience}:{sha256Base64url(nonce)}`; command: `SET key '1' NX PX ttlMs`. Only `'OK'` (the first writer) succeeds; duplicates return `401 SIGNATURE_INVALID`.
+- Redis failures return `503 SECURE_CHANNEL_UNAVAILABLE` via `RedisService.execute`; there is no in-memory fallback and no blind retry.
+- Production Redis **must** use `maxmemory-policy noeviction` (or a dedicated instance/database for nonces); evicting nonce keys silently breaks replay protection.
+
+### Encrypted Tier (Request Body Only)
+
+- The request body is directly a Flattened JWE JSON object (`flattenedJweSchema`); there is no outer `nonce/requestId/responseKey` envelope and no JWE AAD.
+- The protected header requires `alg=ECDH-ES`, `enc=A256GCM`, a server encryption `kid`, `v=2`, and `epk`. Compression (`zip`), unknown `crit`, unprotected headers, and multi-recipient forms are rejected; `maxDecompressedLength: 0` prevents decompression bombs; plaintext length is capped by `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES`.
+- Context binding (method, target, timestamp, nonce, signing kid, audience, and raw JWE bytes) comes from the mandatory outer request signature; encrypted endpoints reject unsigned requests.
+- The guard replaces `req.body` with the decrypted plaintext payload so NestJS pipes validate the actual business body.
+- Clients choose the server key using `activeKid` from discovery (cached for 60 seconds).
 
 ### Error Protocol
 
-Secure channel errors use `application/problem+json` and return a stable error code, a generic description, and a server request ID. Underlying JOSE exceptions are never exposed.
+Errors use `application/problem+json` with a stable `code`, generic title/status, and a server-generated `requestId`; underlying cryptographic or storage exceptions are never exposed.
 
 | HTTP Status | Error Code                   | Scenario                                                     |
 | ----------- | ---------------------------- | ------------------------------------------------------------ |
-| `400`       | `INVALID_ENVELOPE`           | Invalid outer structure or fields                            |
-| `400`       | `INVALID_ENCRYPTED_REQUEST`  | JWE, AAD, or context authentication failure                  |
-| `400`       | `CHALLENGE_INVALID`          | Missing, expired, consumed, or context-mismatched challenge  |
-| `413`       | Handled by the body parser   | Request body exceeds the configured limit                    |
-| `429`       | `RATE_LIMITED`               | Challenge or message request quota exceeded                  |
-| `503`       | `SECURE_CHANNEL_UNAVAILABLE` | Redis is unavailable or the consumption outcome is uncertain |
+| `401`       | `SIGNATURE_REQUIRED`         | Missing or structurally invalid signature headers             |
+| `401`       | `SIGNATURE_INVALID`          | Unknown kid, HMAC mismatch, or replayed/already-used nonce    |
+| `401`       | `SIGNATURE_EXPIRED`          | Timestamp outside the accepted window                        |
+| `400`       | `INVALID_ENCRYPTED_REQUEST`  | Encrypted-tier JWE, protected header, or plaintext validation failure |
+| `429`       | `RATE_LIMITED`               | Signed or sealed request quota exceeded                      |
+| `503`       | `SECURE_CHANNEL_UNAVAILABLE` | Redis unavailable or command outcome uncertain               |
 | `403`       | `HTTPS_REQUIRED`             | Production request did not arrive over HTTPS                 |
+| `413`       | Handled by the body parser   | Request body exceeds `SECURE_CHANNEL_BODY_LIMIT`             |
 
 ## Configuration
 
-The `.env.example` file contains configuration names and non-sensitive examples only. Real private keys are injected through an untracked local environment file or the deployment platform's secret manager.
+`.env.example` contains configuration names and non-sensitive examples only. Real private keys and signing secrets are injected through an untracked local environment file or the deployment platform's secret manager.
 
-| Environment Variable                 | Default or Example       | Description                                                                       |
-| ------------------------------------ | ------------------------ | --------------------------------------------------------------------------------- |
-| `NODE_ENV`                           | `development`            | Runtime environment                                                               |
-| `PORT`                               | `3000`                   | HTTP listening port                                                               |
-| `REDIS_URL`                          | `redis://127.0.0.1:6379` | Redis connection URL                                                              |
-| `SECURE_CHANNEL_PRIVATE_KEYS_JSON`   | None                     | Current and previous P-256 private JWK set                                        |
-| `SECURE_CHANNEL_ACTIVE_KID`          | None                     | Active key ID used for newly issued challenges                                    |
-| `SECURE_CHANNEL_AUDIENCE`            | `nest-secure-channel`    | Environment and purpose isolation identifier                                      |
-| `SECURE_CHANNEL_CHALLENGE_TTL_MS`    | `60000`                  | Challenge TTL, capped at `120000`                                                 |
-| `SECURE_CHANNEL_BODY_LIMIT`          | `64kb`                   | Outer JSON request body limit                                                     |
-| `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES` | `16384`                  | Decrypted plaintext limit in bytes                                                |
-| `CHALLENGE_LIMIT`                    | `10`                     | Challenge requests per tracked IP during the rate-limit window                    |
-| `MESSAGE_LIMIT`                      | `20`                     | Message requests per tracked IP during the rate-limit window                      |
-| `RATE_LIMIT_WINDOW_MS`               | `60000`                  | Shared rate-limit window                                                          |
+| Environment Variable                 | Default or Example       | Description                                                              |
+| ------------------------------------ | ------------------------ | ------------------------------------------------------------------------ |
+| `NODE_ENV`                           | `development`            | Runtime environment                                                      |
+| `PORT`                               | `3000`                   | HTTP listening port                                                      |
+| `REDIS_URL`                          | `redis://127.0.0.1:6379` | Redis connection URL                                                     |
+| `SECURE_CHANNEL_PRIVATE_KEYS_JSON`   | None                     | Current and previous P-256 private JWK set for request-body JWE          |
+| `SECURE_CHANNEL_ACTIVE_KID`          | None                     | Active encryption key ID published as `activeKid`                        |
+| `SECURE_CHANNEL_SIGNING_KEYS_JSON`   | None                     | HMAC signing key ring: JSON array of `{ kid, secret }` (secret ≥32 bytes Base64URL) |
+| `SECURE_CHANNEL_AUDIENCE`            | `nest-secure-channel`    | Environment/purpose isolation identifier included in signatures          |
+| `SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS` | `60000`               | Accepted timestamp skew; nonce TTL is derived as `2 × tolerance`         |
+| `SECURE_CHANNEL_BODY_LIMIT`          | `64kb`                   | Outer JSON request body limit                                            |
+| `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES` | `16384`                  | Decrypted plaintext byte limit                                           |
+| `SIGNED_LIMIT`                       | `60`                     | Signed-tier requests per tracked IP during the rate-limit window        |
+| `SEALED_LIMIT`                       | `20`                     | Encrypted-tier requests per tracked IP during the rate-limit window     |
+| `RATE_LIMIT_WINDOW_MS`               | `60000`                  | Shared rate-limit window                                                 |
 | `TRUST_PROXY`                        | None                     | Actual proxy addresses or subnets, such as `loopback` in a controlled environment |
-
-Rate limits use Redis-backed named buckets and IPv6 `/64` aggregation. Tune them for real workloads and NAT scenarios rather than treating client-supplied device identifiers as trusted identities.
 
 Startup must fail when:
 
-- A private key is missing or malformed.
-- A key is not an EC P-256 key.
-- A `kid` is duplicated or the active `kid` does not exist.
-- A TTL, message size limit, or rate-limiting parameter is outside its allowed range.
+- A private key is missing or malformed, or is not an EC P-256 key.
+- A `kid` is duplicated or the active encryption `kid` does not exist.
+- `SECURE_CHANNEL_SIGNING_KEYS_JSON` is missing, malformed, contains duplicate kids, or a secret decodes to fewer than 32 bytes.
+- A tolerance, message size limit, or rate-limiting parameter is outside its allowed range.
 
-No environment silently generates and uses an ephemeral master key. Local key generation is always an explicit manual command.
+No environment silently generates and uses an ephemeral master or signing key. Local key generation is always an explicit manual command.
 
 ## Local Development
 
@@ -256,7 +249,7 @@ No environment silently generates and uses an ephemeral master key. Local key ge
 
 ### Install and Configure
 
-Copy the example environment file, generate a local key, and place the printed key settings in `.env`:
+Copy the example environment file, generate local keys, and place the printed values in `.env`:
 
 ```bash
 pnpm install
@@ -264,7 +257,7 @@ cp .env.example .env
 pnpm key:generate
 ```
 
-The key utility prints private key material to the terminal for local configuration only. Protect that output and never commit `.env`, private keys, certificates, or local logs.
+The key utility prints private key material, the server signing key ring, and Node client signing env hints to the terminal for local configuration only. Protect that output and never commit `.env`, private keys, signing secrets, certificates, or local logs.
 
 ### Start Redis and the Application
 
@@ -275,29 +268,29 @@ docker compose up -d redis
 pnpm start:dev
 ```
 
-Or point `REDIS_URL` at any reachable Redis 8 instance. To run the reference client in another terminal:
+Or point `REDIS_URL` at any reachable Redis 8 instance. To run the reference client in another terminal, configure its signing key:
 
 ```bash
+export SECURE_CHANNEL_SIGNING_KID='<local-signing-kid>'
+export SECURE_CHANNEL_SIGNING_SECRET='<local-signing-secret>'
 pnpm client:exchange -- "Hello over the secure channel"
 ```
 
 The client accepts HTTP only for explicit loopback development URLs. Set `SECURE_CHANNEL_URL` when the server is not listening on `http://127.0.0.1:3000`.
 
-Stop Docker-managed Redis with `docker compose down`.
-
 ### Business Request Examples
 
-With the server running, execute:
+With the server running and the signing env vars configured:
 
 ```bash
 pnpm client:business
 ```
 
-This command performs two complete encrypted business requests in sequence: login followed by order creation. The client workflow is in `clients/node/business-examples.ts`, and the server-side demo logic is in `src/examples/business-example.service.ts`.
+This command performs two complete business requests in sequence: encrypted-tier login followed by default signed-tier order creation. The client workflow is in `clients/node/business-examples.ts`, and the server-side demo logic is in `src/examples/business-example.service.ts` and `src/examples/channel-example.controller.ts`.
 
-#### 1. Login
+#### 1. Login (`encrypted` tier)
 
-Login reuses the demo email and password from the original “Password Encryption Scheme” article, but no longer manually splits RSA tokens, AES-encrypted passwords, and timestamps. The entire business object is encrypted as JWE plaintext, while HTTPS remains mandatory:
+The login body is encrypted as a JWE using the discovery `activeKid` public key, then signed like every other request; the response is plaintext JSON:
 
 ```json
 {
@@ -309,14 +302,13 @@ Login reuses the demo email and password from the original “Password Encryptio
 
 After validating the demo credentials, the server returns a random `accessToken` valid for five minutes, `tokenType=Bearer`, and `expiresIn`. The CLI prints neither the password nor the access token.
 
-#### 2. Create an Order
+#### 2. Create an Order (`signed` tier)
 
-The second request uses the token decrypted from the login response and carries an independent UUID idempotency key:
+The second request uses the plaintext signed tier; the access token travels in `Authorization: Bearer <token>` and is not placed in the plaintext body:
 
 ```json
 {
   "action": "create-order",
-  "accessToken": "<token from the login response>",
   "idempotencyKey": "4d4ba1a9-fcf6-45f0-a967-ced7e655f2d2",
   "amount": 12900,
   "currency": "CNY"
@@ -325,7 +317,7 @@ The second request uses the token decrypted from the login response and carries 
 
 `amount` is expressed in minor currency units, so `12900` means 129.00 CNY. A successful response contains `orderId`, `status=created`, amount, currency, creation time, and `idempotentReplay`.
 
-A one-time nonce only prevents replay of the same JWE. To retry order creation after an uncertain network outcome, obtain a new challenge and encrypt a new request while reusing the same `idempotencyKey` and business content. The demo service returns the original order ID with `idempotentReplay=true`; reusing the key with a different amount or currency returns `409 IDEMPOTENCY_CONFLICT`.
+A one-time nonce only prevents replay of the same signed request. To retry order creation after an uncertain network outcome, build a new request (new timestamp/nonce/signature) while reusing the same `idempotencyKey` and business content. The demo service returns the original order ID with `idempotentReplay=true`; reusing the key with a different amount or currency returns `409 IDEMPOTENCY_CONFLICT`.
 
 > **Demo boundaries**: Fixed credentials, sessions, and orders live in one process's memory, disappear on restart, and are not shared between instances. Production systems need real authentication, password hashing, persistent sessions or standard tokens, and database unique constraints plus transactions for business idempotency. Do not copy this in-memory implementation into production.
 
@@ -359,7 +351,7 @@ pnpm build
 pnpm lint
 ```
 
-Integration tests use Testcontainers when Docker is available. Without Docker they start an isolated local `redis-server`; set `E2E_REDIS_URL` to use an external Redis instance instead. All variants execute the same real Redis and Lua paths.
+Integration tests use Testcontainers when Docker is available. Without Docker they start an isolated local `redis-server`; set `E2E_REDIS_URL` to use an external Redis instance instead. All variants execute the same real Redis paths.
 
 > **Warning**: e2e tests flush the selected Redis database. `E2E_REDIS_URL` must point only to a dedicated, isolated test instance, never to a development or production database.
 
@@ -374,26 +366,26 @@ pnpm run test:e2e
 pnpm build
 ```
 
-Integration tests cover:
+Integration and unit tests cover:
 
-- A complete bidirectional JWE exchange using the real Node.js client.
-- Login and order-creation requests using real JWE encryption and response decryption.
-- Retrying an order with a new challenge and the same business idempotency key returning the same order.
-- Sequential replay of the same JWE, with only the first request succeeding.
-- At least 32 concurrent replay requests, with exactly one success and exactly one business handler invocation.
-- Two NestJS instances sharing Redis while still allowing the nonce to be consumed only once.
-- Rejection of expired challenges, incorrect contexts, and modified ciphertext, AAD, or tags.
-- Invalid requests not consuming valid challenges.
-- Redis disconnections returning `503`, with no in-memory fallback path.
-- Challenge and message rate limits returning `429`.
-- Public JWKS responses containing no private fields such as `d`.
-- Logs containing no plaintext, nonces, complete JWEs, private keys, or raw cryptographic exceptions.
-- Every e2e test explicitly using `NodeAdapter` to avoid accidentally falling back to Express.
-- The existing `GET /` behavior remaining unchanged.
+- A complete plaintext signed exchange using the real Node.js client, with plaintext response.
+- Encrypted-tier login followed by signed-tier order creation with Authorization header and business idempotency.
+- Discovery document containing public keys only (no `d`), accepted signing kids, and no signing secrets.
+- Missing, malformed, and unknown signature headers returning stable problem codes.
+- Tampered body/target requests rejected without consuming the nonce; replays rejected.
+- At least 32 concurrent copies of the same signed request: exactly one succeeds.
+- Timestamps outside the tolerance window rejected with `SIGNATURE_EXPIRED`.
+- Signed GET requests covering query strings and empty-body digests.
+- Encrypted tier rejecting unsigned and plaintext requests; decryption failure not consuming the nonce; replay rejected.
+- Production HTTPS enforcement (`403 HTTPS_REQUIRED`).
+- Separate `signed` and `sealed` rate limits returning `429`.
+- Request bodies above the parser limit returning `413`.
+- Two NestJS instances sharing Redis: cross-instance nonce consumption, concurrent 32-way race, shared rate limits, and `503` when Redis stops (no in-memory fallback).
+- Existing `GET /` behavior unchanged; all e2e tests explicitly use `NodeAdapter`.
 
 ## Deployment and Key Rotation
 
-### HTTPS and Proxies
+### HTTPS, Proxies, and Deployment Requirements
 
 Production environments must use a trusted reverse proxy or load balancer to provide:
 
@@ -403,29 +395,41 @@ Production environments must use a trusted reverse proxy or load balancer to pro
 - HSTS.
 - Edge request size and timeout limits.
 
-The NestJS application port must not bypass the proxy and be exposed directly to the public network. `NodeAdapter`'s `trustProxy` option must contain only actual proxy addresses or subnets. Never trust every proxy unconditionally, and do not use the numeric hop counts that `NodeAdapter` does not support.
+The NestJS application port must not bypass the proxy and be exposed directly to the public network. `NodeAdapter`'s `trustProxy` option must contain only actual proxy addresses or subnets. Never trust every proxy unconditionally, and do not use numeric hop counts that `NodeAdapter` does not support.
 
-Local development and tests may use HTTP only on explicitly configured loopback addresses.
+Additional origin requirements for signature verification:
+
+- Gateways/proxies must forward the raw request-target and raw JSON body bytes unchanged on protected routes; do not rewrite paths or re-serialize JSON bodies.
+- `rawBody: true` is enabled in `src/main.ts` and test helpers so `req.rawBody` holds the exact bytes signed by clients.
+- Clients need reasonably accurate clocks (NTP); requests outside the configured tolerance are rejected.
+- Redis must use `maxmemory-policy noeviction` (or isolate nonce keys) so replay tokens are never evicted early.
+- For browsers calling cross-origin APIs, allow headers `x-sc-kid`, `x-sc-timestamp`, `x-sc-nonce`, `x-sc-signature` and set a large `Access-Control-Max-Age` to amortize CORS preflight; same-origin calls have no extra preflight.
+- Local development and tests may use HTTP only on explicitly configured loopback addresses.
 
 ### Key Rotation
 
-The rotation sequence is fixed:
+Signing keys (HMAC):
+
+1. Add the new `kid`/secret to `SECURE_CHANNEL_SIGNING_KEYS_JSON` on every instance while keeping the old key (ring capacity 4).
+2. Distribute the new secret to clients and let them switch `kid`.
+3. Wait at least `2 × SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS`.
+4. Remove the old key and never reuse its `kid`. Emergency revocation is simply removing the key from the ring.
+
+Encryption keys (request-body JWE):
 
 1. Give every application instance the ability to decrypt with the new private key.
-2. Publish a JWKS containing the new public key.
-3. Switch newly issued challenges to the new active `kid`.
-4. Retain the old private key until the maximum old challenge TTL and all in-flight requests have expired.
+2. Publish a discovery document containing the new public key.
+3. Switch the active `kid` to the new key.
+4. Retain the old private key until in-flight requests have finished.
 5. Remove the old private key and never reuse its `kid`.
-
-Emergency revocation may intentionally invalidate unconsumed challenges, but a revoked key must never remain trusted.
 
 ### Logging and Caching
 
-- Challenge and message responses set `Cache-Control: no-store`.
-- Logs contain only request IDs, event names, status codes, durations, and necessary non-sensitive `kid` values.
-- Request bodies, response bodies, decrypted plaintext, private keys, nonces, and complete JWEs are never logged.
+- Protected example responses set `Cache-Control: no-store`; discovery sets `Cache-Control: public, max-age=60`.
+- Logs contain only request identifiers, event names, status codes, durations, and necessary non-sensitive `kid` values.
+- Request bodies, response bodies, decrypted plaintext, signing secrets, private keys, nonces, and complete JWEs are never logged.
 - Each application process reuses a single Redis client; never create a connection per request.
-- Redis security commands disable the offline queue to prevent non-idempotent commands from being sent again after reconnection.
+- Redis security commands keep `disableOfflineQueue` enabled to prevent non-idempotent commands from being replayed after reconnection.
 
 ## Project Layout
 
@@ -442,21 +446,35 @@ nest-secure-channel/
 │   ├── config/
 │   ├── examples/
 │   │   ├── business-example.schemas.ts
-│   │   └── business-example.service.ts
+│   │   ├── business-example.service.ts
+│   │   ├── channel-example.controller.ts
+│   │   └── business-example.service.spec.ts
 │   ├── redis/
 │   │   ├── redis.module.ts
 │   │   ├── redis.service.ts
 │   │   └── redis-throttler.storage.ts
 │   ├── secure-channel/
-│   │   ├── challenge/
 │   │   ├── crypto/
+│   │   │   ├── jwe-codec.service.ts
+│   │   │   └── jwe-codec.service.spec.ts
 │   │   ├── keys/
+│   │   ├── policy/
+│   │   │   ├── channel-tier.ts
+│   │   │   └── channel-tier.decorator.ts
+│   │   ├── replay/
+│   │   │   ├── nonce.store.ts
+│   │   │   ├── redis-nonce.store.ts
+│   │   │   └── replay-protection.service.ts
+│   │   ├── signing/
+│   │   │   ├── signature.ts
+│   │   │   ├── signing-key.service.ts
+│   │   │   └── request-signature.service.ts
+│   │   ├── channel-security.guard.ts
 │   │   ├── secure-channel.controller.ts
 │   │   ├── secure-channel.errors.ts
 │   │   ├── secure-channel.filter.ts
 │   │   ├── secure-channel.module.ts
 │   │   ├── secure-channel.schemas.ts
-│   │   ├── secure-channel.service.ts
 │   │   ├── secure-channel.types.ts
 │   │   └── secure-transport.guard.ts
 │   ├── app.module.ts

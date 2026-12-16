@@ -1,84 +1,135 @@
 /*
- * 用途：按真实客户端协议构造测试用加密请求，并保留用于验证响应的临时私钥。
- * Purpose: Build test encrypted requests using the real client protocol and retain the ephemeral private key needed to verify responses.
+ * 用途：按真实客户端协议构造签名请求头、发送签名请求，并构造加密档的 Flattened JWE 请求体。
+ * Purpose: Build signature headers, send signed requests, and construct encrypted-tier Flattened JWE bodies following the real client protocol.
  * 运行位置：Vitest 单元和 e2e 测试进程；不启动独立服务。
  * Runtime: Vitest unit and e2e processes; no standalone service is started.
  */
 import { randomBytes } from 'node:crypto';
+import { FlattenedEncrypt, importJWK, JWK } from 'jose';
 import {
-  calculateJwkThumbprint,
-  CryptoKey,
-  exportJWK,
-  FlattenedEncrypt,
-  generateKeyPair,
-  importJWK,
-  JWK,
-} from 'jose';
-import { createRequestAad } from '../../src/secure-channel/crypto/request-context.js';
-import {
-  secureEnvelopeSchema,
-  SecureRequestEnvelope,
-} from '../../src/secure-channel/secure-channel.schemas.js';
-import {
-  ChallengeResponse,
-  SECURE_CHANNEL_PROTOCOL_VERSION,
-} from '../../src/secure-channel/secure-channel.types.js';
+  SIGNATURE_HEADERS,
+  computeSignature,
+  createSignatureBase,
+  hashBody,
+} from '../../src/secure-channel/signing/signature.js';
+import { SECURE_CHANNEL_PROTOCOL_VERSION } from '../../src/secure-channel/secure-channel.types.js';
 
-/**
- * 测试请求及其响应解密材料。responsePrivateKey 仅用于测试内存，绝不能写入日志或提交真实私钥。
- * Test request and its response-decryption material. responsePrivateKey is test-only in-memory data; never log it or commit real private keys.
- */
-export interface EncryptedTestRequest {
-  envelope: SecureRequestEnvelope;
-  responsePrivateKey: CryptoKey;
-  responseKid: string;
+/** 构造签名头所需参数。/ Parameters needed to build signature headers. */
+export interface SignatureHeaderOptions {
+  method: string;
+  target: string;
+  rawBody?: string;
+  audience?: string;
+  kid: string;
+  secret: string;
+  timestamp?: number;
+  nonce?: string;
 }
 
 /**
- * 生成 request ID 和临时响应密钥对，构造请求 AAD，再使用服务端公钥创建 Flattened JWE。
- * Generate a request ID and ephemeral response key pair, build request AAD, then create a Flattened JWE with the server public key.
- * @param serverJwk 从服务端 JWKS 获取的公共 JWK。/ Public JWK obtained from server JWKS.
- * @param challenge 服务端签发的一次性 challenge。/ Single-use challenge issued by the server.
- * @param message 要加密的测试消息。/ Test message to encrypt.
- * @returns 可提交的外层信封，以及验证响应所需的私钥和 kid。/ Submittable outer envelope plus the private key and kid needed to verify its response.
+ * 生成 4 个合法签名请求头；测试可覆盖 timestamp、nonce 或 kid 模拟篡改/重放。
+ * Produce four valid signature headers; tests may override timestamp, nonce, or kid to simulate tampering or replay.
+ * @param options 方法、目标、原始 body 与密钥参数。/ Method, target, raw body, and key parameters.
+ * @returns 小写请求头对象。/ Lowercase header object.
  */
-export async function createEncryptedRequest(
-  serverJwk: JWK,
-  challenge: ChallengeResponse,
-  message = 'sensitive payload',
-): Promise<EncryptedTestRequest> {
+export function createSignatureHeaders(
+  options: SignatureHeaderOptions,
+): Record<string, string> {
+  const timestamp = options.timestamp ?? Date.now();
+  const nonce = options.nonce ?? randomBytes(16).toString('base64url');
+  const base = createSignatureBase({
+    audience: options.audience ?? 'nest-secure-channel',
+    kid: options.kid,
+    timestamp: String(timestamp),
+    nonce,
+    method: options.method,
+    target: options.target,
+    bodyDigest: hashBody(
+      options.rawBody === undefined
+        ? undefined
+        : Buffer.from(options.rawBody, 'utf8'),
+    ),
+  });
+  const signature = computeSignature(
+    Buffer.from(options.secret, 'base64url'),
+    base,
+  );
+  return {
+    [SIGNATURE_HEADERS.kid]: options.kid,
+    [SIGNATURE_HEADERS.timestamp]: String(timestamp),
+    [SIGNATURE_HEADERS.nonce]: nonce,
+    [SIGNATURE_HEADERS.signature]: signature,
+  };
+}
+
+/** 发送签名 HTTP 请求的选项。/ Options for sending a signed HTTP request. */
+export interface SendSignedOptions extends Omit<
+  SignatureHeaderOptions,
+  'target' | 'method' | 'rawBody'
+> {
+  method?: string;
+  path: string;
+  body?: string;
+  omitSignatureHeaders?: boolean;
+  headers?: Record<string, string>;
+  tamperHeaders?: (headers: Record<string, string>) => Record<string, string>;
+}
+
+/**
+ * 向测试应用发送一次签名请求；默认按是否有 body 选择 POST/GET，并对实际发送的 body 签名。
+ * Send one signed request to a test application; choose POST/GET from whether a body exists and sign the exact body sent.
+ * @param baseUrl 测试应用 URL。/ Test application URL.
+ * @param options 路径、body、密钥和可选头篡改。/ Path, body, key, and optional header tampering.
+ * @returns fetch 的原始响应。/ Raw fetch response.
+ */
+export function sendSigned(baseUrl: string, options: SendSignedOptions) {
+  const method =
+    options.method ?? (options.body === undefined ? 'GET' : 'POST');
+  let signatureHeaders = createSignatureHeaders({
+    method,
+    target: options.path,
+    rawBody: options.body,
+    audience: options.audience,
+    kid: options.kid,
+    secret: options.secret,
+    timestamp: options.timestamp,
+    nonce: options.nonce,
+  });
+  if (options.tamperHeaders) {
+    signatureHeaders = options.tamperHeaders(signatureHeaders);
+  }
+  const headers: Record<string, string> = {
+    ...(options.body === undefined
+      ? {}
+      : { 'content-type': 'application/json' }),
+    ...(options.omitSignatureHeaders ? {} : signatureHeaders),
+    ...options.headers,
+  };
+  return fetch(`${baseUrl}${options.path}`, {
+    method,
+    headers,
+    body: options.body,
+  });
+}
+
+/**
+ * 使用服务端公钥构造加密档请求 JWE（无 AAD，协议版本 2）。
+ * Build an encrypted-tier request JWE with the server public key (no AAD, protocol version 2).
+ * @param serverJwk 服务端活动加密公钥。/ Server active encryption public key.
+ * @param payload 要放入 JWE 明文的业务数据。/ Business data placed in the JWE plaintext.
+ * @returns Flattened JWE JSON。/ Flattened JWE JSON.
+ */
+export async function createSealedRequest(serverJwk: JWK, payload: unknown) {
+  if (!serverJwk.kid) {
+    throw new Error('Server JWK is missing kid');
+  }
   const serverKey = await importJWK(serverJwk, 'ECDH-ES');
-  const responsePair = await generateKeyPair('ECDH-ES', {
-    crv: 'P-256',
-    extractable: true,
-  });
-  const responseKey = await exportJWK(responsePair.publicKey);
-  const responseKid = await calculateJwkThumbprint(responseKey, 'sha256');
-  const requestId = randomBytes(16).toString('base64url');
-  const aad = createRequestAad({
-    audience: challenge.audience,
-    nonce: challenge.nonce,
-    requestId,
-    serverKid: challenge.kid,
-    responseKeyThumbprint: responseKid,
-  });
-  const jwe = await new FlattenedEncrypt(
-    new TextEncoder().encode(JSON.stringify({ message })),
-  )
+  return new FlattenedEncrypt(new TextEncoder().encode(JSON.stringify(payload)))
     .setProtectedHeader({
       alg: 'ECDH-ES',
       enc: 'A256GCM',
-      kid: challenge.kid,
+      kid: serverJwk.kid,
       v: SECURE_CHANNEL_PROTOCOL_VERSION,
     })
-    .setAdditionalAuthenticatedData(aad)
     .encrypt(serverKey);
-  const envelope = secureEnvelopeSchema.parse({
-    nonce: challenge.nonce,
-    requestId,
-    responseKey,
-    jwe,
-  });
-
-  return { envelope, responsePrivateKey: responsePair.privateKey, responseKid };
 }

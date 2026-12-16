@@ -4,17 +4,41 @@
  * 运行位置：NestJS 服务端请求处理过程中。
  * Runtime: During NestJS server request processing.
  */
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, UnauthorizedException } from '@nestjs/common';
 
 /**
- * 创建统一 challenge 错误，不区分过期、已消费或上下文不匹配，减少可被利用的信息差异。
- * Create a uniform challenge error without distinguishing expiry, consumption, or context mismatch, reducing informative differences available to attackers.
- * @returns 带稳定错误码的 400 异常。/ A 400 exception with a stable error code.
+ * 创建缺失或结构非法签名头的错误。
+ * Create an error for missing or structurally invalid signature headers.
+ * @returns 带稳定错误码的 401 异常。/ A 401 exception with a stable error code.
  */
-export function invalidChallenge(): BadRequestException {
-  return new BadRequestException({
-    code: 'CHALLENGE_INVALID',
-    message: 'Challenge is invalid, expired, or already consumed',
+export function signatureRequired(): UnauthorizedException {
+  return new UnauthorizedException({
+    code: 'SIGNATURE_REQUIRED',
+    message: 'Signed request headers are required',
+  });
+}
+
+/**
+ * 创建统一签名失败错误，折叠未知 kid、MAC 不符和重放，避免形成预言机。
+ * Create a uniform signature failure that folds unknown kids, MAC mismatches, and replays, avoiding an oracle.
+ * @returns 带稳定错误码的 401 异常。/ A 401 exception with a stable error code.
+ */
+export function signatureInvalid(): UnauthorizedException {
+  return new UnauthorizedException({
+    code: 'SIGNATURE_INVALID',
+    message: 'Request signature is invalid or already used',
+  });
+}
+
+/**
+ * 创建时间戳超窗错误。
+ * Create a timestamp-out-of-window error.
+ * @returns 带稳定错误码的 401 异常。/ A 401 exception with a stable error code.
+ */
+export function signatureExpired(): UnauthorizedException {
+  return new UnauthorizedException({
+    code: 'SIGNATURE_EXPIRED',
+    message: 'Request timestamp is outside the accepted window',
   });
 }
 

@@ -1,32 +1,32 @@
 # nest-secure-channel
 
-基于 NestJS 的安全通信通道，目标是在 HTTPS 之上提供标准 JWE 请求与响应加密、跨实例一次性 nonce 防重放，以及共享限流能力。
+基于 NestJS 的请求安全层：**默认使用明文 JSON + 请求头 HMAC-SHA256 签名**，只对显式标记的敏感接口加密请求体，响应一律明文 JSON；在 HTTPS 之上提供跨实例防重放、共享限流和 Node.js 参考客户端。
 
-项目用于验证和承载安全通信协议，不自研密码学算法，也不将客户端加密描述为绝对防抓包或绝对防爬方案。
+项目用于验证和承载通信协议，不自研密码学算法，也不将应用层签名或加密描述为绝对防抓包或绝对防爬方案。
 
-> **当前状态**：安全通道、Node.js 参考客户端、登录与创建订单业务示例、基于 Redis 的防重放机制以及单元和集成测试均已实现。下述命令和协议细节均对应当前仓库。
+> **当前状态**：协议 v2 已实现：分档签名/加密请求、明文响应、基于 Redis 的共享 nonce 防重放、共享限流、Node.js 参考客户端、登录与订单业务示例，以及单元和集成测试。下述命令和协议细节均对应当前仓库。
 
 ## 安全目标
 
 当前版本已实现：
 
-- 使用 Flattened JWE 加密业务请求和成功响应。
-- 使用 `ECDH-ES`、`P-256` 和 `A256GCM`，由 `jose` 管理标准密码学细节。
-- 使用 Redis TTL 管理短期 challenge，并通过 Lua 原子比较删除消费一次性 nonce。
-- 将 nonce、request ID、HTTP 方法、路径、audience 和密钥指纹绑定到 JWE AAD。
-- 在单实例和多实例部署中，保证同一加密请求最多进入业务逻辑一次。
-- 使用共享 Redis 限流约束 challenge 发放和消息提交。
+- 默认档（`signed`）：明文 JSON 请求 + HMAC-SHA256 签名，覆盖方法、原始请求目标、audience、kid、时间戳、nonce 和原始请求体摘要。
+- 敏感档（`encrypted`）：登录等敏感接口的请求体使用 Flattened JWE（`ECDH-ES`、`P-256`、`A256GCM`）加密，仍必须携带合法签名头。
+- 响应一律明文 JSON（受保护路由设置 `Cache-Control: no-store`），不再加密响应，也不需要客户端一次性响应密钥对。
+- 防重放：时间戳窗口 + 客户端 nonce + Redis `SET NX PX` 原子一次性消费；nonce TTL 由 `2 × 容差` 推导；单实例和多实例有效。
+- 公开发现端点（`/v1/secure-channel/keys`）返回服务端公钥、活动加密 kid、接受的签名 kid、audience 和签名版本。
+- 共享 Redis 限流，使用独立的 `signed` 与 `sealed` 命名桶。
 - 提供 Node.js 参考客户端和真实 Redis 集成测试。
 
 ## 安全边界
 
-应用层加密只能提高抓包、协议逆向和自动化爬取的成本，不能改变客户端需要处理明文这一事实。
+应用层签名和加密只能提高抓包、重放、协议逆向和自动化脚本的成本，不能改变客户端需要处理明文这一事实。
 
-- HTTPS 用于认证服务器并保护网络传输，JWE 不能替代 TLS。
-- 控制客户端运行环境的人仍可读取加解密前后的数据、修改代码或 hook 客户端函数。
-- 爬虫可以执行正常客户端流程，因此防重放不等于防爬。
-- JWE 不提供客户端身份认证；实际业务仍需认证、授权、配额和行为风控。
-- 加密不会隐藏 IP、时序、路由、报文长度等流量元数据。
+- HTTPS 用于认证服务器并保护网络传输，应用层签名或 JWE 不能替代 TLS。
+- `signed` 档**不隐藏**请求体与响应体：TLS 终止层、代理、日志和浏览器 DevTools 仍可读取明文；`encrypted` 档只隐藏请求体。
+- 内嵌在客户端（浏览器 bundle、移动 App、共享 HMAC 密钥）的密钥可被提取。签名**不是**客户端身份认证；真正的授权仍由 Bearer/会话凭据、配额和行为风控承担，不得用验签结果做权限判定。
+- 防重放阻止抓包重放与改包，但爬虫可以执行正常客户端流程；限流、认证和风控仍是主要防滥用手段。
+- 签名与加密都不隐藏 IP、时序、路由、报文长度等流量元数据。
 - 登录和订单仅是固定凭据与进程内存储的演示，不是生产认证系统，也不提供跨实例业务幂等保证。
 
 ## 技术栈
@@ -41,206 +41,202 @@
 
 ### 主要依赖
 
-| 依赖                    | 用途                                     |
-| ----------------------- | ---------------------------------------- |
-| `jose 6.x`              | Flattened JWE、JWK、JWKS、JWK Thumbprint |
-| `redis 6.x`             | challenge 存储、原子消费和共享限流       |
-| `@nestjs/config`        | 环境配置加载                             |
-| `zod 4.x`               | 环境、envelope 和业务 payload 校验       |
-| `@nestjs/throttler`     | 路由级限流生命周期                       |
-| `helmet`                | 基础 HTTP 安全响应头                     |
-| `tsx`                   | 执行本地 TypeScript 客户端和密钥工具     |
-| `@testcontainers/redis` | 使用真实 Redis 的集成测试                |
+| 依赖                    | 用途                                       |
+| ----------------------- | ------------------------------------------ |
+| `jose 6.x`              | Flattened JWE、JWK、JWKS、JWK Thumbprint   |
+| `redis 6.x`             | nonce 防重放存储、原子 `SET NX PX` 和共享限流 |
+| `@nestjs/config`        | 环境配置加载                               |
+| `zod 4.x`               | 环境、签名头、JWE 和业务 payload 校验       |
+| `@nestjs/throttler`     | 路由级限流生命周期                         |
+| `helmet`                | 基础 HTTP 安全响应头                       |
+| `tsx`                   | 执行本地 TypeScript 客户端和密钥工具       |
+| `@testcontainers/redis` | 使用真实 Redis 的集成测试                  |
 
-不引入 `node-rsa`、`crypto-js` 或自研 RSA/AES 拼接协议，也不在首版同时维护 HPKE 第二套实现。
+不引入 `node-rsa`、`crypto-js` 或自研 RSA/AES 拼接协议；HMAC 与 SHA-256 使用 `node:crypto`。
 
 ## 架构
 
 ```text
-Node.js 客户端                         NestJS 服务端
-      │                                      │
-      │  GET /v1/secure-channel/keys          │
-      │──────────────────────────────────────>│
-      │             公共 JWKS                 │
-      │<──────────────────────────────────────│
-      │                                      │
-      │  POST /v1/secure-channel/challenges   │
-      │──────────────────────────────────────>│
-      │                        Redis SET NX PX │
-      │                                      │
-      │       nonce、expiresAt、kid            │
-      │<──────────────────────────────────────│
-      │                                      │
-      │ 生成 request ID 和一次性响应密钥对      │
-      │ 构造 AAD 并生成请求 Flattened JWE       │
-      │                                      │
-      │  POST /v1/secure-channel/messages     │
-      │──────────────────────────────────────>│
-      │                                      │
-      │         challenge 预检                 │
-      │         JWE 认证解密                   │
-      │         AAD 与 payload 校验            │
-      │         Redis Lua 原子消费 nonce       │
-      │         业务处理且仅处理一次            │
-      │         使用响应公钥生成响应 JWE        │
-      │                                      │
-      │              响应 Flattened JWE         │
-      │<──────────────────────────────────────│
-      │                                      │
-      │ 使用当次响应私钥解密并核对上下文         │
+Node.js 客户端                                    NestJS 服务端
+      │                                                │
+      │  GET /v1/secure-channel/keys（可缓存 60 秒）    │
+      │───────────────────────────────────────────────>│
+      │  discovery：keys、activeKid、signingKids、      │
+      │             audience、signatureVersion          │
+      │<───────────────────────────────────────────────│
+      │                                                │
+      │  POST /v1/examples/orders（签名档）             │
+      │  x-sc-kid / x-sc-timestamp / x-sc-nonce /       │
+      │  x-sc-signature    +    明文 JSON 请求体         │
+      │───────────────────────────────────────────────>│
+      │              SecureTransportGuard（HTTPS）      │
+      │              ThrottlerGuard（signed 桶）         │
+      │              ChannelSecurityGuard：             │
+      │                验签（不触碰 Redis）              │
+      │                nonce 原子消费（SET NX PX）       │
+      │                业务处理                         │
+      │<───────────────────────────────────────────────│
+      │                 明文 JSON 响应                  │
+      │                                                │
+      │  POST /v1/examples/login（加密档）              │
+      │  签名头  +  Flattened JWE 请求体                 │
+      │───────────────────────────────────────────────>│
+      │              验签                               │
+      │              JWE 解密 + 明文 Schema 校验         │
+      │              nonce 原子消费                     │
+      │              业务处理                           │
+      │<───────────────────────────────────────────────│
+      │                 明文 JSON 响应                  │
 ```
 
 ## 协议规范
 
 ### HTTP 端点
 
-| 方法   | 路径                            | 说明                                            |
-| ------ | ------------------------------- | ----------------------------------------------- |
-| `GET`  | `/v1/secure-channel/keys`       | 返回仍被接受的公共 JWKS，可短时缓存             |
-| `POST` | `/v1/secure-channel/challenges` | 创建短期一次性 challenge，响应禁止缓存          |
-| `POST` | `/v1/secure-channel/messages`   | 提交加密 envelope，成功响应为新的 Flattened JWE |
+| 方法   | 路径                      | 档位        | 说明                                                       |
+| ------ | ------------------------- | ----------- | ---------------------------------------------------------- |
+| `GET`  | `/v1/secure-channel/keys` | `public`    | 发现文档：公钥、`activeKid`、`signingKids`、`audience` 和签名版本 |
+| `POST` | `/v1/examples/login`      | `encrypted` | 敏感示例：JWE 请求体，明文登录响应                          |
+| `POST` | `/v1/examples/orders`     | `signed`    | 订单示例：明文请求体 + `Authorization` 中的 Bearer 令牌     |
+| `POST` | `/v1/examples/messages`   | `signed`    | 消息回执示例：明文请求和响应                                |
+| `GET`  | `/v1/examples/catalog`    | `signed`    | 带空 body 摘要的签名 GET 示例                               |
 
-challenge 使用 `POST`，因为它会在 Redis 创建有状态记录。首版消息路由固定且不接收查询参数，避免 URL 规范化差异。
+发现文档字段：
 
-### 随机值与有效期
+- `keys`：用于请求体加密的服务端公共 JWKS（永不包含 `d` 等私有字段）。
+- `activeKid`：新加密请求使用的服务端加密密钥 ID。
+- `signingKids`：当前接受的 HMAC 签名密钥 ID（永不发布 secret）。
+- `audience` 与 `signatureVersion`。
 
-- nonce 由 `node:crypto` 生成 32 字节随机数，并使用 Base64URL 编码。
-- Redis key 使用 nonce 的 SHA-256 摘要，而不是明文 nonce。
-- request ID 由客户端生成至少 16 字节随机数，并使用 Base64URL 编码。
-- challenge 默认 TTL 为 60 秒，配置上限为 120 秒，以 Redis TTL 为准且不可续期。
-- nonce 只用于防重放，绝不用作 AES-GCM IV。
-- CEK、ECDH 临时密钥和 IV 均由 `jose` 生成。
+### 分档与路由装饰器
 
-### 请求 envelope
+| 档位        | 请求体                             | 典型场景                                         |
+| ----------- | ---------------------------------- | ------------------------------------------------ |
+| `signed`    | 明文 JSON + 4 个签名请求头          | 默认用于大多数业务接口；凭据放 `Authorization` 头 |
+| `encrypted` | Flattened JWE + 4 个签名请求头       | 登录密码、支付、证件、密钥等敏感请求体            |
+| `public`    | 明文，不验签                       | `GET /` 与发现端点                               |
 
-外层 JSON 固定包含：
+`@SignedChannel()`、`@EncryptedChannel()`、`@PublicChannel()` 设置档位元数据并绑定 `SecureTransportGuard`、`ThrottlerGuard`、`ChannelSecurityGuard`（公开档只绑定 `SecureTransportGuard`）。挂在 `ChannelSecurityGuard` 下但未声明档位的路由默认按 `signed` 处理（fail-closed）。
 
-| 字段          | 说明                                      |
-| ------------- | ----------------------------------------- |
-| `nonce`       | 服务端签发的一次性 nonce                  |
-| `requestId`   | 客户端为本次请求生成的随机 ID             |
-| `responseKey` | 客户端为本次请求生成的 P-256 响应公钥 JWK |
-| `jwe`         | 使用服务端公钥加密的 Flattened JWE JSON   |
+因为装饰器会绑定 Guard，请**每条路由只使用一个通道装饰器**：同一控制器所有路由档位一致时放在类上，否则逐方法声明。不要把类级装饰器与方法级覆盖叠加使用，否则 NestJS 会执行两遍 Guard 链（重复验签和重复计费限流）。
 
-`responseKey` 只能包含公开字段。对应私钥仅保存在当前客户端调用的内存中，不写磁盘、Cookie 或持久存储。
+限流使用 `signed`（`SIGNED_LIMIT`，默认 60）和 `sealed`（`SEALED_LIMIT`，默认 20）命名桶，窗口为 `RATE_LIMIT_WINDOW_MS`，IPv6 按 `/64` 聚合。验签失败与重放尝试同样受限流保护。
 
-请求 JWE 的 protected header 固定包含：
+### 签名请求头（固定 4 个）
 
-- `alg=ECDH-ES`
-- `enc=A256GCM`
-- 服务端 `kid`
-- 协议版本
+| 请求头           | 格式                                                     |
+| ---------------- | -------------------------------------------------------- |
+| `x-sc-kid`       | 签名密钥 id，`[A-Za-z0-9_-]{1,64}`                       |
+| `x-sc-timestamp` | 13 位 Unix 毫秒时间戳（`Date.now()`）                    |
+| `x-sc-nonce`     | 16 字节随机数 Base64URL（22 字符）                       |
+| `x-sc-signature` | HMAC-SHA256 Base64URL（43 字符）                         |
 
-禁止 JWE 压缩、未知 `crit`、未保护业务头和多接收者形式。
+请求目标包含方法与路径/查询串且不做规范化；响应不再加密，因此不需要 request ID。
 
-### 请求 AAD
+### 规范化签名串
 
-请求 AAD 使用以下固定顺序数组的 UTF-8 JSON 编码：
-
-```text
-[
-  'nest-secure-channel/request',
-  1,
-  audience,
-  nonce,
-  requestId,
-  'POST',
-  '/v1/secure-channel/messages',
-  serverKid,
-  responseKeyThumbprint
-]
-```
-
-服务端从 challenge 记录、实际路由和 envelope 重建预期 AAD。JWE 认证解密后，必须严格比较返回的 `additionalAuthenticatedData` 与预期字节，再验证明文 schema。
-
-解密前的外层字段只用于候选密钥查找和廉价预检，不视为可信数据。
-
-### 响应加密
-
-不能复用请求 JWE 内部生成的 `epk` 来加密响应：客户端没有该内部临时密钥对应的私钥。
-
-服务端使用请求 envelope 中已由 AAD 绑定的一次性 `responseKey`，独立执行一次 `ECDH-ES + A256GCM` 加密。响应 AAD 为：
+规范化签名为以下固定顺序数组的 UTF-8 JSON 编码：
 
 ```text
 [
-  'nest-secure-channel/response',
+  'nest-secure-channel/signature',
   1,
   audience,
+  kid,
+  timestamp,          // 十进制字符串
   nonce,
-  requestId,
-  'POST',
-  '/v1/secure-channel/messages'
+  method,             // 大写 HTTP 方法
+  target,             // 原始 request-target：pathname + search，不做规范化
+  bodyDigest          // base64url(sha256(rawBodyBytes))；空 body 为 sha256(空)
 ]
 ```
 
-客户端使用当次响应私钥解密，并核对算法、AAD、nonce 和 request ID。请求与响应不复用 CEK、IV 或自研密钥派生规则。
+- `target`：客户端使用 `url.pathname + url.search`；服务端使用 `req.originalUrl`（原始请求目标，不解码、不去前缀）。
+- `bodyDigest`：基于实际发送/接收的原始字节计算。客户端对将要发送的字符串/Buffer 求摘要；服务端使用 `req.rawBody`，绝不基于重新序列化后的 JSON 计算。
+- 签名：`HMAC-SHA256(secret, canonical)` 后 Base64URL 编码，使用 `crypto.timingSafeEqual` 比较（长度不等立即失败）。
+- 字段顺序、域分隔符和版本号属于线协议，修改必须双端同步升级。
 
-### 防重放顺序
+### 校验顺序与防重放
 
-消息处理必须遵循唯一顺序：
+`ChannelSecurityGuard` 中的唯一校验流水线：
 
 ```text
-body/schema 预检
-  → challenge 预检
-  → JWE 认证解密
-  → AAD 与 payload 校验
-  → Redis Lua 原子消费 nonce
-  → 业务处理且仅处理一次
-  → 生成新的响应 JWE
+解析签名头（结构/长度校验）
+  → 时间戳窗口检查（|now - timestamp| <= tolerance；不触碰 Redis）
+  → 按 kid 查找签名密钥
+  → 计算 body 摘要 + canonical + HMAC，常量时间比较
+  → 仅加密档：JWE 解密 + 明文 Schema 校验
+  → Redis SET NX PX 原子消费 nonce（首个写入者获胜）
+  → 业务处理（仅处理一次）
 ```
 
-关键约束：
+铁律：
 
-- 无效密文、错误 AAD 或非法 payload 不消费 challenge。
-- 只有原子消费成功的实例可以执行后续业务。
-- nonce 在业务副作用前消费，业务失败后不得恢复。
-- Redis 故障或消费结果不确定时返回 `503`，不降级为内存存储，也不盲目重试。
-- 有副作用的真实业务需要独立幂等键，不能把一次性 nonce 当作长期幂等机制。
+- 验签失败不解密；解密失败不消费；任一校验失败的请求都不触碰 Redis。
+- nonce 消费先于业务副作用，业务失败后不回滚。
+- 无效请求不能消耗其他请求的 nonce。
+- 真正有副作用的业务仍需独立幂等键；一次性 nonce 不是长期幂等机制。
+
+防重放细节：
+
+- `SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS`：默认 `60000`（范围 5000–120000）。
+- nonce TTL 推导为 `2 × tolerance`（覆盖完整新鲜窗口），不提供独立 TTL 配置以免配错。
+- Redis key：`secure-channel:nonce:{audience}:{sha256Base64url(nonce)}`；命令：`SET key '1' NX PX ttlMs`。只有返回 `'OK'` 的首次写入成功；重复请求返回 `401 SIGNATURE_INVALID`。
+- Redis 故障经 `RedisService.execute` 返回 `503 SECURE_CHANNEL_UNAVAILABLE`，无内存降级、无盲目重试。
+- 生产 Redis **必须**配置 `maxmemory-policy noeviction`（或使用独立实例/数据库存放 nonce）；nonce key 被驱逐会静默破坏防重放。
+
+### 加密档（仅请求体）
+
+- 请求体直接是 Flattened JWE JSON（`flattenedJweSchema`）；没有外层 `nonce/requestId/responseKey` 信封，也不使用 JWE AAD。
+- 保护头要求 `alg=ECDH-ES`、`enc=A256GCM`、服务端加密 `kid`、`v=2` 与 `epk`；拒绝 `zip`、未知 `crit`、未保护头与多接收者形式；`maxDecompressedLength: 0` 防压缩炸弹；明文长度受 `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES` 限制。
+- 方法、目标、时间戳、nonce、签名 kid、audience 与 JWE 原始字节的上下文绑定由必选的签名头覆盖；加密档拒绝无签名请求。
+- Guard 解密后把 `req.body` 替换为明文 payload，让 NestJS 管道校验真实业务请求体。
+- 客户端使用发现文档中的 `activeKid` 选择服务端公钥（缓存 60 秒）。
 
 ### 错误协议
 
-安全通道错误使用 `application/problem+json`，返回稳定错误码、通用说明和服务端 request ID，不暴露底层 JOSE 异常。
+错误使用 `application/problem+json`，包含稳定 `code`、通用标题/状态和由服务端生成的 `requestId`；不暴露底层密码学或存储异常。
 
-| HTTP 状态 | 错误码                       | 场景                                         |
-| --------- | ---------------------------- | -------------------------------------------- |
-| `400`     | `INVALID_ENVELOPE`           | 外层结构或字段非法                           |
-| `400`     | `INVALID_ENCRYPTED_REQUEST`  | JWE、AAD 或上下文认证失败                    |
-| `400`     | `CHALLENGE_INVALID`          | challenge 不存在、过期、已消费或上下文不匹配 |
-| `413`     | 由 body parser 处理          | 请求体超过限制                               |
-| `429`     | `RATE_LIMITED`               | challenge 或消息请求超过配额                 |
-| `503`     | `SECURE_CHANNEL_UNAVAILABLE` | Redis 不可用或消费结果不确定                 |
-| `403`     | `HTTPS_REQUIRED`             | 生产环境请求未通过 HTTPS 到达                |
+| HTTP 状态 | 错误码                       | 场景                                                       |
+| --------- | ---------------------------- | ---------------------------------------------------------- |
+| `401`     | `SIGNATURE_REQUIRED`         | 缺失或结构非法的签名请求头                                  |
+| `401`     | `SIGNATURE_INVALID`          | 未知 kid、HMAC 不符或 nonce 重放/已使用                      |
+| `401`     | `SIGNATURE_EXPIRED`          | 时间戳超出允许窗口                                          |
+| `400`     | `INVALID_ENCRYPTED_REQUEST`  | 加密档 JWE、保护头或明文校验失败                             |
+| `429`     | `RATE_LIMITED`               | 签名档或加密档请求超过配额                                  |
+| `503`     | `SECURE_CHANNEL_UNAVAILABLE` | Redis 不可用或命令结果不确定                                |
+| `403`     | `HTTPS_REQUIRED`             | 生产环境请求未通过 HTTPS 到达                               |
+| `413`     | 由 body parser 处理          | 请求体超过 `SECURE_CHANNEL_BODY_LIMIT`                      |
 
 ## 配置
 
-`.env.example` 只提供配置名称和无敏感值示例。真实私钥通过本地未跟踪环境文件或部署平台 Secret 注入。
+`.env.example` 只提供配置名称和无敏感值示例。真实私钥与签名密钥通过本地未跟踪环境文件或部署平台 Secret 注入。
 
-| 环境变量                             | 默认值或示例             | 说明                                             |
-| ------------------------------------ | ------------------------ | ------------------------------------------------ |
-| `NODE_ENV`                           | `development`            | 运行环境                                         |
-| `PORT`                               | `3000`                   | HTTP 监听端口                                    |
-| `REDIS_URL`                          | `redis://127.0.0.1:6379` | Redis 连接 地址                                  |
-| `SECURE_CHANNEL_PRIVATE_KEYS_JSON`   | 无                       | 当前及上一 代 P-256 私钥 JWK 集合                |
-| `SECURE_CHANNEL_ACTIVE_KID`          | 无                       | 新 challenge 使用的活动密钥 ID                   |
-| `SECURE_CHANNEL_AUDIENCE`            | `nest-secure-channel`    | 环境与用途 隔离标识                              |
-| `SECURE_CHANNEL_CHALLENGE_TTL_MS`    | `60000`                  | challenge TTL，最大 `120000`                     |
-| `SECURE_CHANNEL_BODY_LIMIT`          | `64kb`                   | 外层 JSON 请求体上限                             |
-| `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES` | `16384`                  | 解密明文字 节数上限                              |
-| `CHALLENGE_LIMIT`                    | `10`                     | 限流窗口内 每个被跟踪 IP 的 challenge 请求配额   |
-| `MESSAGE_LIMIT`                      | `20`                     | 限流窗口内 每个被跟踪 IP 的消息请求配额          |
-| `RATE_LIMIT_WINDOW_MS`               | `60000`                  | 共享限流窗 口                                    |
-| `TRUST_PROXY`                        | 无                       | 实际代理地 址或网段，例如受控环境使用 `loopback` |
-
-限流使用基于 Redis 的命名桶和 IPv6 `/64` 聚合。应根据真实负载和 NAT 场景调整配额，不要将客户端提供的设备标识视为可信身份。
+| 环境变量                                 | 默认值或示例             | 说明                                                              |
+| ---------------------------------------- | ------------------------ | ----------------------------------------------------------------- |
+| `NODE_ENV`                               | `development`            | 运行环境                                                          |
+| `PORT`                                   | `3000`                   | HTTP 监听端口                                                     |
+| `REDIS_URL`                              | `redis://127.0.0.1:6379` | Redis 连接地址                                                    |
+| `SECURE_CHANNEL_PRIVATE_KEYS_JSON`       | 无                       | 请求体 JWE 使用的当前及上一代 P-256 私钥 JWK 集合                  |
+| `SECURE_CHANNEL_ACTIVE_KID`              | 无                       | 活动加密密钥 ID，发布为 `activeKid`                                |
+| `SECURE_CHANNEL_SIGNING_KEYS_JSON`       | 无                       | HMAC 签名密钥环：`{ kid, secret }` JSON 数组（secret 解码后 ≥32 字节 Base64URL） |
+| `SECURE_CHANNEL_AUDIENCE`                | `nest-secure-channel`    | 写入签名的环境/用途隔离标识                                        |
+| `SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS`  | `60000`                  | 允许的时间戳偏差；nonce TTL 推导为 `2 × tolerance`                 |
+| `SECURE_CHANNEL_BODY_LIMIT`              | `64kb`                   | 外层 JSON 请求体上限                                              |
+| `SECURE_CHANNEL_MAX_PLAINTEXT_BYTES`     | `16384`                  | 解密明文字节数上限                                                |
+| `SIGNED_LIMIT`                           | `60`                     | 限流窗口内每个被跟踪 IP 的签名档请求配额                           |
+| `SEALED_LIMIT`                           | `20`                     | 限流窗口内每个被跟踪 IP 的加密档请求配额                           |
+| `RATE_LIMIT_WINDOW_MS`                   | `60000`                  | 共享限流窗口                                                      |
+| `TRUST_PROXY`                            | 无                       | 实际代理地址或网段，例如受控环境使用 `loopback`                    |
 
 以下情况必须拒绝启动：
 
-- 私钥缺失或格式非法。
-- 密钥不是 EC P-256。
-- `kid` 重复或活动 `kid` 不存在。
-- TTL、报文上限或限流参数超出允许范围。
+- 私钥缺失、格式非法或不是 EC P-256。
+- `kid` 重复或活动加密 `kid` 不存在。
+- `SECURE_CHANNEL_SIGNING_KEYS_JSON` 缺失、格式非法、`kid` 重复，或某个 secret 解码后不足 32 字节。
+- 时间戳容差、报文上限或限流参数超出允许范围。
 
-任何环境都不会静默生成并使用临时主密钥；本地密钥始终通过显式手动命令生成。
+任何环境都不会静默生成并使用临时主密钥或签名密钥；本地密钥始终通过显式手动命令生成。
 
 ## 本地开发
 
@@ -253,7 +249,7 @@ body/schema 预检
 
 ### 安装与配置
 
-复制示例环境文件，生成本地密钥，并将命令输出的密钥配置写入 `.env`：
+复制示例环境文件，生成本地密钥，并将命令输出的配置写入 `.env`：
 
 ```bash
 pnpm install
@@ -261,7 +257,7 @@ cp .env.example .env
 pnpm key:generate
 ```
 
-密钥工具会将私钥材料打印到终端，仅供本地配置使用。请保护该输出，切勿提交 `.env`、私钥、证书或本地日志。
+密钥工具会将私钥材料、服务端签名密钥环和 Node 客户端签名环境变量提示打印到终端，仅供本地配置使用。请保护该输出，切勿提交 `.env`、私钥、签名密钥、证书或本地日志。
 
 ### 启动 Redis 和应用
 
@@ -272,29 +268,29 @@ docker compose up -d redis
 pnpm start:dev
 ```
 
-也可以将 `REDIS_URL` 指向任意可访问的 Redis 8 实例。在另一个终端运行参考客户端：
+也可以将 `REDIS_URL` 指向任意可访问的 Redis 8 实例。在另一个终端配置客户端签名密钥后运行：
 
 ```bash
+export SECURE_CHANNEL_SIGNING_KID='<本地签名 kid>'
+export SECURE_CHANNEL_SIGNING_SECRET='<本地签名 secret>'
 pnpm client:exchange -- "Hello over the secure channel"
 ```
 
-客户端仅对显式指定的回环开发 URL 允许 HTTP。服务端未监听 `http://127.0.0.1:3000` 时，请设置 `SECURE_CHANNEL_URL`。
-
-使用 `docker compose down` 停止由 Docker 管理的 Redis。
+客户端仅对显式指定的回环开发 URL 允许 HTTP。服务端未监听 `http://127.0.0.1:3000` 时请设置 `SECURE_CHANNEL_URL`。
 
 ### 业务请求示例
 
-启动服务端后运行：
+启动服务端并配置签名环境变量后运行：
 
 ```bash
 pnpm client:business
 ```
 
-该命令依次完成“登录”和“登录后创建订单”两个完整的加密业务请求。客户端实现位于 `clients/node/business-examples.ts`，服务端演示逻辑位于 `src/examples/business-example.service.ts`。
+该命令依次完成两个完整业务请求：加密档登录和默认签名档创建订单。客户端实现位于 `clients/node/business-examples.ts`，服务端演示逻辑位于 `src/examples/business-example.service.ts` 与 `src/examples/channel-example.controller.ts`。
 
-#### 1. 登录
+#### 1. 登录（`encrypted` 档）
 
-登录沿用旧文章《密码加密方案》中的演示邮箱和密码，但不再手工拆分 RSA TOKEN、AES 密码和时间戳字段。整个业务对象统一作为 JWE 明文加密，HTTPS 仍是必需的传输底座：
+登录请求体使用发现文档中的 `activeKid` 公钥加密为 JWE，并与其他请求一样携带签名头；响应为明文 JSON：
 
 ```json
 {
@@ -306,14 +302,13 @@ pnpm client:business
 
 服务端校验演示凭据后返回五分钟有效的随机 `accessToken`、`tokenType=Bearer` 和 `expiresIn`。CLI 不打印密码或访问令牌。
 
-#### 2. 创建订单
+#### 2. 创建订单（`signed` 档）
 
-第二个请求使用上一步解密得到的令牌，并携带独立的 UUID 幂等键：
+第二个请求使用明文签名档；访问令牌放在 `Authorization: Bearer <token>` 中，不出现在明文请求体里：
 
 ```json
 {
   "action": "create-order",
-  "accessToken": "<登录响应中的令牌>",
   "idempotencyKey": "4d4ba1a9-fcf6-45f0-a967-ced7e655f2d2",
   "amount": 12900,
   "currency": "CNY"
@@ -322,7 +317,7 @@ pnpm client:business
 
 `amount` 使用最小货币单位，`12900` 表示 129.00 CNY。成功响应包含 `orderId`、`status=created`、金额、币种、创建时间和 `idempotentReplay`。
 
-一次性 nonce 只能阻止同一份 JWE 被重放。网络结果不确定后，如果需要重试创建订单，应获取新的 challenge 并重新加密，同时复用相同 `idempotencyKey` 和业务内容。演示服务会返回原订单号并标记 `idempotentReplay=true`；相同幂等键对应不同金额或币种时返回 `409 IDEMPOTENCY_CONFLICT`。
+一次性 nonce 只能阻止同一份签名请求被重放。网络结果不确定后，如需重试创建订单，应构造新请求（新的时间戳/nonce/签名），同时复用相同 `idempotencyKey` 和业务内容。演示服务会返回原订单号并标记 `idempotentReplay=true`；相同幂等键对应不同金额或币种时返回 `409 IDEMPOTENCY_CONFLICT`。
 
 > **演示边界**：固定凭据、会话和订单均保存在单个进程内存中，重启即丢失，多实例之间不共享。生产系统应使用真实身份认证、密码哈希、持久化会话或标准令牌，以及数据库唯一约束和事务实现业务幂等；不要照搬该内存实现。
 
@@ -356,7 +351,7 @@ pnpm build
 pnpm lint
 ```
 
-集成测试在 Docker 可用时使用 Testcontainers；没有 Docker 时启动隔离的本地 `redis-server`。也可设置 `E2E_REDIS_URL` 使用外部 Redis 实例。所有方式都执行相同的真实 Redis 和 Lua 路径。
+集成测试在 Docker 可用时使用 Testcontainers；没有 Docker 时启动隔离的本地 `redis-server`。也可设置 `E2E_REDIS_URL` 使用外部 Redis 实例。所有方式都执行相同的真实 Redis 路径。
 
 > **注意**：e2e 测试会清空所选 Redis 数据库。`E2E_REDIS_URL` 只能指向专用的隔离测试实例，绝不能指向开发或生产数据库。
 
@@ -371,26 +366,26 @@ pnpm run test:e2e
 pnpm build
 ```
 
-集成测试覆盖：
+集成与单元测试覆盖：
 
-- 使用真实 Node.js 客户端完成双向 JWE 交换。
-- 登录与创建订单业务请求均经过真实 JWE 加密和响应解密。
-- 使用新 challenge 和相同业务幂等键重试订单时返回同一订单。
-- 相同 JWE 顺序重放只有第一次成功。
-- 至少 32 个并发重放请求中恰好一个成功，业务处理器只执行一次。
-- 两个 NestJS 实例共享 Redis 时仍只能消费 nonce 一次。
-- challenge 到期、错误上下文、密文/AAD/tag 篡改均被拒绝。
-- 无效请求不消费合法 challenge。
-- Redis 断开时返回 `503`，不存在内存降级路径。
-- challenge 和 messages 限流返回 `429`。
-- 公共 JWKS 不包含 `d` 等私有字段。
-- 日志不包含明文、nonce、完整 JWE、私钥或原始密码学异常。
-- 所有 e2e 显式使用 `NodeAdapter`，避免测试意外回落到 Express。
-- 现有 `GET /` 行为保持不变。
+- 使用真实 Node.js 客户端完成明文签名交换并解析明文响应。
+- 加密档登录 + 签名档创建订单（`Authorization` 头与业务幂等）。
+- 发现文档只含公钥（无 `d`）、接受的签名 kid，且不含签名密钥。
+- 缺失、畸形与未知 kid 签名头返回稳定错误码。
+- 篡改 body/target 的请求被拒绝且不消费 nonce；重放被拒绝。
+- 同一签名请求 32 路并发恰好一个成功。
+- 超窗时间戳返回 `SIGNATURE_EXPIRED`。
+- 签名 GET 支持查询串与空 body 摘要。
+- 加密档拒绝无签名和明文请求；解密失败不消费 nonce；重放被拒绝。
+- 生产环境强制 HTTPS（`403 HTTPS_REQUIRED`）。
+- `signed` 与 `sealed` 分别限流返回 `429`。
+- 超过 parser 上限的请求体返回 `413`。
+- 两个 NestJS 实例共享 Redis：跨实例消费、32 路并发、共享限流，Redis 停止时 `503` 且无内存降级。
+- 现有 `GET /` 行为不变；所有 e2e 显式使用 `NodeAdapter`。
 
 ## 部署与密钥轮换
 
-### HTTPS 与代理
+### HTTPS、代理与部署要求
 
 生产环境必须由受信反向代理或负载均衡器提供：
 
@@ -402,27 +397,39 @@ pnpm build
 
 NestJS 应用端口不得绕过代理直接暴露公网。`NodeAdapter` 的 `trustProxy` 只能配置实际代理地址或网段，禁止无条件信任所有代理，也不能使用其不支持的数字跳数。
 
-本地开发和测试仅允许显式配置的 loopback HTTP。
+签名校验的额外要求：
+
+- 受保护路由上的网关/代理必须原样透传原始请求目标和 JSON body 字节，不得重写路径或重新序列化 JSON。
+- `src/main.ts` 与测试辅助已开启 `rawBody: true`，使 `req.rawBody` 保存客户端签名的原始字节。
+- 客户端时钟需基本准确（NTP）；超出容差的请求会被拒绝。
+- Redis 必须使用 `maxmemory-policy noeviction`（或隔离 nonce keys），避免防重放 token 被提前驱逐。
+- 浏览器跨源调用时需允许请求头 `x-sc-kid`、`x-sc-timestamp`、`x-sc-nonce`、`x-sc-signature`，并把 `Access-Control-Max-Age` 配大以摊薄 CORS 预检；同源调用无额外预检。
+- 本地开发和测试仅允许显式配置的 loopback HTTP。
 
 ### 密钥轮换
 
-轮换顺序固定为：
+签名密钥（HMAC）：
+
+1. 在所有实例的 `SECURE_CHANNEL_SIGNING_KEYS_JSON` 中加入新 `kid`/secret，同时保留旧密钥（密钥环容量 4）。
+2. 分发新 secret 给客户端并切换到新 `kid`。
+3. 等待至少 `2 × SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS`。
+4. 移除旧密钥，旧 `kid` 永不复用。紧急吊销就是从密钥环中移除该 `kid`。
+
+加密密钥（请求体 JWE）：
 
 1. 所有应用实例获得新私钥的解密能力。
-2. 发布包含新公钥的 JWKS。
-3. 将新 challenge 切换到新的活动 `kid`。
-4. 保留旧私钥，等待旧 challenge 最大 TTL 和在途请求结束。
+2. 发布包含新公钥的发现文档。
+3. 将活动 `kid` 切换到新密钥。
+4. 保留旧私钥，等待在途请求结束。
 5. 移除旧私钥，旧 `kid` 永不复用。
-
-紧急撤销可以主动使未消费 challenge 失败，但不能继续信任已经撤销的密钥。
 
 ### 日志与缓存
 
-- challenge 和消息响应设置 `Cache-Control: no-store`。
-- 日志只记录 request ID、事件名、状态码、耗时和必要的非敏感 `kid`。
-- 不记录请求体、响应体、解密明文、私钥、nonce 或完整 JWE。
+- 受保护示例响应设置 `Cache-Control: no-store`；发现文档设置 `Cache-Control: public, max-age=60`。
+- 日志只记录请求标识、事件名、状态码、耗时和必要的非敏感 `kid`。
+- 不记录请求体、响应体、解密明文、签名密钥、私钥、nonce 或完整 JWE。
 - 每个应用进程复用同一个 Redis 客户端，禁止每请求创建连接。
-- Redis 安全命令禁用 offline queue，避免故障恢复后重复发送非幂等命令。
+- Redis 安全命令保持 `disableOfflineQueue`，避免故障恢复后重复发送非幂等命令。
 
 ## 项目结构
 
@@ -439,21 +446,35 @@ nest-secure-channel/
 │   ├── config/
 │   ├── examples/
 │   │   ├── business-example.schemas.ts
-│   │   └── business-example.service.ts
+│   │   ├── business-example.service.ts
+│   │   ├── channel-example.controller.ts
+│   │   └── business-example.service.spec.ts
 │   ├── redis/
 │   │   ├── redis.module.ts
 │   │   ├── redis.service.ts
 │   │   └── redis-throttler.storage.ts
 │   ├── secure-channel/
-│   │   ├── challenge/
 │   │   ├── crypto/
+│   │   │   ├── jwe-codec.service.ts
+│   │   │   └── jwe-codec.service.spec.ts
 │   │   ├── keys/
+│   │   ├── policy/
+│   │   │   ├── channel-tier.ts
+│   │   │   └── channel-tier.decorator.ts
+│   │   ├── replay/
+│   │   │   ├── nonce.store.ts
+│   │   │   ├── redis-nonce.store.ts
+│   │   │   └── replay-protection.service.ts
+│   │   ├── signing/
+│   │   │   ├── signature.ts
+│   │   │   ├── signing-key.service.ts
+│   │   │   └── request-signature.service.ts
+│   │   ├── channel-security.guard.ts
 │   │   ├── secure-channel.controller.ts
 │   │   ├── secure-channel.errors.ts
 │   │   ├── secure-channel.filter.ts
 │   │   ├── secure-channel.module.ts
 │   │   ├── secure-channel.schemas.ts
-│   │   ├── secure-channel.service.ts
 │   │   ├── secure-channel.types.ts
 │   │   └── secure-transport.guard.ts
 │   ├── app.module.ts

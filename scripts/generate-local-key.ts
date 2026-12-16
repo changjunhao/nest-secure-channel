@@ -6,6 +6,7 @@
  * 安全警告：stdout 会有意包含私钥字段 d；真实输出不得提交、公开粘贴或用于生产。
  * Security warning: stdout intentionally contains the private field d; never commit or publicly paste real output, and do not use it for production.
  */
+import { randomBytes } from 'node:crypto';
 import { calculateJwkThumbprint, exportJWK, generateKeyPair } from 'jose';
 
 const { privateKey } = await generateKeyPair('ECDH-ES', {
@@ -30,3 +31,17 @@ console.log(
   `SECURE_CHANNEL_PRIVATE_KEYS_JSON='${JSON.stringify([configuredJwk])}'`,
 );
 console.log(`SECURE_CHANNEL_ACTIVE_KID='${kid}'`);
+
+// 生成签名档 HMAC-SHA256 共享密钥；仅用于本地开发，不得提交真实值。
+// Generate a signed-tier HMAC-SHA256 shared key; local development only, never commit real values.
+const signingKey = {
+  kid: 'local-signing-1',
+  secret: randomBytes(32).toString('base64url'),
+};
+console.log(
+  `SECURE_CHANNEL_SIGNING_KEYS_JSON='${JSON.stringify([signingKey])}'`,
+);
+console.log(`# Node client: SECURE_CHANNEL_SIGNING_KID='${signingKey.kid}'`);
+console.log(
+  `# Node client: SECURE_CHANNEL_SIGNING_SECRET='${signingKey.secret}'`,
+);

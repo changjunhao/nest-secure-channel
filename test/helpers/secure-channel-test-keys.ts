@@ -4,6 +4,7 @@
  * 运行位置：Vitest 单元和 e2e 测试进程。
  * Runtime: Vitest unit and e2e test processes.
  */
+import { randomBytes } from 'node:crypto';
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, JWK } from 'jose';
 
 /**
@@ -44,4 +45,22 @@ export async function generateTestKey(): Promise<TestKey> {
   } as TestKey['jwk'];
 
   return { kid, jwk };
+}
+
+/** 测试签名密钥：kid 标识版本，secret 为 Base64URL 编码的 32 字节共享密钥。/ Test signing key: kid identifies the version and secret is a Base64URL-encoded 32-byte shared key. */
+export interface TestSigningKey {
+  kid: string;
+  secret: string;
+}
+
+/**
+ * 生成仅用于当前测试的 HMAC 签名密钥。
+ * Generate an HMAC signing key used only by the current test.
+ * @param kid 可选密钥标识。/ Optional key identifier.
+ * @returns 测试签名密钥配置。/ Test signing key configuration.
+ */
+export function generateTestSigningKey(
+  kid = 'test-signing-key',
+): TestSigningKey {
+  return { kid, secret: randomBytes(32).toString('base64url') };
 }

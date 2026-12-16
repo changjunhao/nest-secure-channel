@@ -1,6 +1,6 @@
 /*
- * 用途：用 Zod 校验安全通道的运行时数据，包括 challenge、公钥、JWE 和外层请求信封。
- * Purpose: Validate runtime secure-channel data with Zod, including challenges, public keys, JWE objects, and outer request envelopes.
+ * 用途：用 Zod 校验安全通道的运行时数据，包括签名请求头、发现文档、公钥、JWE 和业务明文。
+ * Purpose: Validate runtime secure-channel data with Zod, including signature headers, discovery documents, public keys, JWE objects, and business plaintext.
  * 运行位置：NestJS 服务端、Node.js 参考客户端和 Vitest 测试进程。
  * Runtime: The NestJS server, Node.js reference client, and Vitest test processes.
  * 阅读导航：对应 TypeScript 契约见 secure-channel.types.ts。
@@ -8,25 +8,23 @@
  */
 import { z } from 'zod';
 import { businessPayloadSchema } from '../examples/business-example.schemas.js';
-import {
-  SECURE_CHANNEL_MESSAGE_METHOD,
-  SECURE_CHANNEL_MESSAGE_PATH,
-} from './secure-channel.types.js';
+import { SIGNATURE_VERSION } from './signing/signature.js';
 
-/** 32 字节随机值经 Base64URL 编码后为 43 个字符。/ A 32-byte random value has 43 characters after Base64URL encoding. */
-export const nonceSchema = z.base64url().length(43);
+/** 16 字节随机值经 Base64URL 编码后为 22 个字符。/ A 16-byte random value has 22 characters after Base64URL encoding. */
+export const nonceSchema = z.base64url().length(22);
 
-/** 校验 Redis 中保存的 challenge；.strict() 会拒绝未声明字段。/ Validate a stored Redis challenge; .strict() rejects undeclared fields. */
-export const challengeRecordSchema = z
+/** 校验签名请求头；缺失或格式不符都会在解析阶段被拒绝。/ Validate signature headers; missing or malformed values are rejected during parsing. */
+export const signatureHeadersSchema = z
   .object({
-    kid: z.string().min(1),
-    audience: z.string().min(1),
-    method: z.literal(SECURE_CHANNEL_MESSAGE_METHOD),
-    path: z.literal(SECURE_CHANNEL_MESSAGE_PATH),
-    issuedAt: z.number().int().nonnegative(),
-    expiresAt: z.number().int().positive(),
+    kid: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+    timestamp: z.string().regex(/^\d{13}$/),
+    nonce: nonceSchema,
+    signature: z.base64url().length(43),
   })
   .strict();
+
+/** 从签名请求头解析出的强类型值。/ Strongly typed values parsed from signature headers. */
+export type SignatureHeaders = z.infer<typeof signatureHeadersSchema>;
 
 /** 限制解密后的消息结构和字符数，字节上限另由 JWE 编解码服务检查。/ Limit decrypted message structure and characters; the JWE codec separately enforces the byte limit. */
 export const messagePayloadSchema = z
@@ -63,18 +61,6 @@ export const jwksSchema = z
   .object({ keys: z.array(serverPublicJwkSchema).min(1).max(4) })
   .strict();
 
-/** 校验客户端收到的 challenge 响应。/ Validate a challenge response received by a client. */
-export const challengeResponseSchema = z
-  .object({
-    nonce: nonceSchema,
-    expiresAt: z.number().int().positive(),
-    kid: z.string().min(1),
-    audience: z.string().min(1),
-    alg: z.literal('ECDH-ES'),
-    enc: z.literal('A256GCM'),
-  })
-  .strict();
-
 /** 校验 Flattened JWE JSON 结构；此结构检查本身不代表密文已经通过认证。/ Validate Flattened JWE JSON shape; structural validation alone does not authenticate ciphertext. */
 export const flattenedJweSchema = z
   .object({
@@ -87,21 +73,19 @@ export const flattenedJweSchema = z
   })
   .strict();
 
-/**
- * 校验消息端点的外层信封。requestId 是 16 字节随机值的 22 字符 Base64URL 编码，responseKey 是本次响应的临时公钥。
- * Validate the outer envelope for the message endpoint. requestId is a 22-character Base64URL encoding of 16 random bytes, and responseKey is the ephemeral public key for this response.
- */
-export const secureEnvelopeSchema = z
+/** 校验公开发现文档：服务端公钥集合、活动密钥、接受的签名 kid、audience 和签名版本。/ Validate the public discovery document: server public keys, active key, accepted signing kids, audience, and signature version. */
+export const channelDiscoverySchema = z
   .object({
-    nonce: nonceSchema,
-    requestId: z.base64url().length(22),
-    responseKey: publicJwkSchema,
-    jwe: flattenedJweSchema,
+    keys: z.array(serverPublicJwkSchema).min(1).max(4),
+    activeKid: z.string().min(1),
+    signingKids: z.array(z.string().min(1).max(64)).min(1).max(4),
+    audience: z.string().min(1),
+    signatureVersion: z.literal(SIGNATURE_VERSION),
   })
   .strict();
 
-/** 从外层信封 Schema 推导的请求类型。/ Request type inferred from the outer-envelope schema. */
-export type SecureRequestEnvelope = z.infer<typeof secureEnvelopeSchema>;
+/** 从发现文档 Schema 推导的响应类型。/ Response type inferred from the discovery schema. */
+export type ChannelDiscovery = z.infer<typeof channelDiscoverySchema>;
 
 /** 校验服务端回执的接受状态和 ISO 日期时间。/ Validate the server receipt's acceptance state and ISO date-time. */
 export const messageReceiptSchema = z

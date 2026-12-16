@@ -28,11 +28,12 @@ export const environmentSchema = z.object({
   REDIS_URL: z.url().default('redis://127.0.0.1:6379'),
   SECURE_CHANNEL_PRIVATE_KEYS_JSON: z.string().min(2),
   SECURE_CHANNEL_ACTIVE_KID: z.string().min(1),
+  SECURE_CHANNEL_SIGNING_KEYS_JSON: z.string().min(2),
   SECURE_CHANNEL_AUDIENCE: z.string().min(1).default('nest-secure-channel'),
-  SECURE_CHANNEL_CHALLENGE_TTL_MS: z.coerce
+  SECURE_CHANNEL_TIMESTAMP_TOLERANCE_MS: z.coerce
     .number()
     .int()
-    .min(1_000)
+    .min(5_000)
     .max(120_000)
     .default(60_000),
   SECURE_CHANNEL_MAX_PLAINTEXT_BYTES: z.coerce
@@ -45,8 +46,8 @@ export const environmentSchema = z.object({
     .string()
     .regex(/^\d+(?:kb|mb)$/)
     .default('64kb'),
-  CHALLENGE_LIMIT: z.coerce.number().int().min(1).default(10),
-  MESSAGE_LIMIT: z.coerce.number().int().min(1).default(20),
+  SIGNED_LIMIT: z.coerce.number().int().min(1).default(60),
+  SEALED_LIMIT: z.coerce.number().int().min(1).default(20),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1_000).default(60_000),
   // 只接受代理地址或子网；数字跳数容易因部署拓扑误判而信任错误客户端。
   // Accept proxy addresses or subnets only; numeric hop counts can trust the wrong client when deployment topology differs.

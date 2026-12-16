@@ -1,43 +1,27 @@
 /*
- * 用途：认证并解密客户端 JWE 请求，再用客户端的一次性响应公钥加密服务端回执。
- * Purpose: Authenticate and decrypt client JWE requests, then encrypt server receipts with the client's ephemeral response public key.
- * 运行位置：NestJS 服务端的安全通道消息处理阶段。
- * Runtime: The secure-channel message-processing stage in the NestJS server.
- * 阅读导航：AAD 的字段和顺序见 request-context.ts，处理顺序见 secure-channel.service.ts。
- * Reading path: See request-context.ts for AAD fields and secure-channel.service.ts for processing order.
+ * 用途：认证并解密加密档请求体（Flattened JWE），并提取通过严格 Schema 校验的业务明文。
+ * Purpose: Authenticate and decrypt encrypted-tier request bodies (Flattened JWE) and extract business plaintext validated by strict schemas.
+ * 运行位置：NestJS 服务端 ChannelSecurityGuard 内，在验签通过之后、nonce 消费之前调用。
+ * Runtime: Inside the NestJS ChannelSecurityGuard, after signature verification and before nonce consumption.
+ * 阅读导航：响应不再加密；上下文绑定由外层请求签名覆盖，JWE 只负责请求体机密性。
+ * Reading path: Responses are no longer encrypted; context binding is covered by the outer request signature, and JWE only provides request-body confidentiality.
  */
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import {
-  base64url,
-  calculateJwkThumbprint,
-  CryptoKey,
-  FlattenedEncrypt,
-  FlattenedJWE,
-  flattenedDecrypt,
-  importJWK,
-} from 'jose';
+import { base64url, flattenedDecrypt } from 'jose';
 import { z } from 'zod';
 import { Environment } from '../../config/environment.js';
 import { KeyProviderService } from '../keys/key-provider.service.js';
 import { invalidEncryptedRequest } from '../secure-channel.errors.js';
 import {
-  securePayloadSchema,
+  flattenedJweSchema,
   publicJwkSchema,
-  SecureRequestEnvelope,
+  securePayloadSchema,
 } from '../secure-channel.schemas.js';
 import {
-  SecurePayload,
-  SecureResponse,
   SECURE_CHANNEL_PROTOCOL_VERSION,
-  StoredChallenge,
+  SecurePayload,
 } from '../secure-channel.types.js';
-import {
-  bytesEqual,
-  createRequestAad,
-  createResponseAad,
-  ResponseAadContext,
-} from './request-context.js';
 
 /**
  * 受保护头必须固定使用 ECDH-ES 和 A256GCM，并包含协议版本、服务端 kid 及 jose 生成的临时公钥 epk。
@@ -54,25 +38,12 @@ const protectedHeaderSchema = z
   .strict();
 
 /**
- * 已认证请求及其响应加密材料。payload 是业务明文，其余字段把响应绑定到原请求和临时响应密钥。
- * An authenticated request together with its response-encryption material. payload is business plaintext; the other fields bind the response to the original request and ephemeral response key.
- */
-export interface DecryptedRequest {
-  payload: SecurePayload;
-  responseKey: CryptoKey;
-  responseKid: string;
-  responseContext: ResponseAadContext;
-}
-
-/**
- * 封装 JWE 编解码，使控制器和服务编排无需直接处理密码学细节。
- * Encapsulate JWE encoding and decoding so controllers and orchestration services do not handle cryptographic details directly.
+ * 封装加密档请求的 JWE 解析与认证解密，使 Guard 和业务层不直接处理密码学细节。
+ * Encapsulate encrypted-tier request JWE parsing and authenticated decryption so guards and business code do not handle cryptographic details directly.
  */
 @Injectable()
 export class JweCodecService {
   /**
-   * 注入服务端密钥环和经过校验的应用配置。
-   * Inject the server key ring and validated application configuration.
    * @param keys 按 kid 提供私钥的密钥服务。/ Key service that supplies private keys by kid.
    * @param config 提供明文字节上限等配置。/ Configuration supplying values such as the plaintext byte limit.
    */
@@ -82,60 +53,25 @@ export class JweCodecService {
   ) {}
 
   /**
-   * 在解密前读取候选 kid，以查找 challenge 和服务端密钥。此时头部尚未认证，不能据此信任请求。
-   * Read a candidate kid before decryption to locate the challenge and server key. The header is not authenticated yet and must not be trusted.
-   * @param envelope 已通过外层结构校验的请求信封。/ Request envelope that has passed outer structural validation.
-   * @returns 受保护头声明的服务端密钥标识。/ Server key identifier declared by the protected header.
-   * @throws 头部无法解析或不符合算法契约时抛出统一 400 异常。/ Throws the uniform 400 exception when the header cannot be parsed or violates the algorithm contract.
-   */
-  readRequestKeyId(envelope: SecureRequestEnvelope): string {
-    try {
-      return protectedHeaderSchema.parse(this.decodeHeader(envelope)).kid;
-    } catch {
-      throw invalidEncryptedRequest();
-    }
-  }
-
-  /**
-   * 验证 challenge 上下文、JWE 算法、AAD 和明文限制，然后解析业务消息并导入响应公钥。
-   * Validate challenge context, JWE algorithms, AAD, and plaintext limits, then parse the business message and import the response public key.
-   * @param envelope 包含 nonce、request ID、响应公钥和 JWE 的外层信封。/ Outer envelope containing the nonce, request ID, response public key, and JWE.
-   * @param challenge 先前从存储读取并校验的 challenge。/ Challenge previously read from storage and validated.
-   * @returns 已认证明文及生成绑定响应所需的数据。/ Authenticated plaintext and the data needed to create a bound response.
+   * 校验 JWE 结构、算法白名单、保护头、未保护头与明文上限，然后解析业务明文。
+   * Validate JWE shape, algorithm allowlist, protected header, unprotected headers, and plaintext limit, then parse business plaintext.
+   * @param input 已解析的请求体 JSON，预期为 Flattened JWE。/ Parsed request-body JSON expected to be a Flattened JWE.
+   * @returns 通过结构校验的业务明文。/ Business plaintext that passed schema validation.
    * @throws 任一认证或解析步骤失败时抛出统一 400 异常。/ Throws the uniform 400 exception when any authentication or parsing step fails.
    */
-  async decryptRequest(
-    envelope: SecureRequestEnvelope,
-    challenge: StoredChallenge,
-  ): Promise<DecryptedRequest> {
+  async decryptRequest(input: unknown): Promise<SecurePayload> {
     try {
-      const header = protectedHeaderSchema.parse(this.decodeHeader(envelope));
-      if (header.kid !== challenge.record.kid) {
-        throw new Error('Unexpected key ID');
-      }
+      const jwe = flattenedJweSchema.parse(input);
+      const header = protectedHeaderSchema.parse(this.decodeHeader(jwe));
+      const privateKey = this.keys.getPrivateKey(header.kid);
 
-      const responseKid = await calculateJwkThumbprint(
-        envelope.responseKey,
-        'sha256',
-      );
-      const expectedAad = createRequestAad({
-        audience: challenge.record.audience,
-        nonce: envelope.nonce,
-        requestId: envelope.requestId,
-        serverKid: challenge.record.kid,
-        responseKeyThumbprint: responseKid,
-      });
       // jose 只有在标签、密文和 AAD 一致时才会认证解密成功；禁止解压可避免压缩炸弹。
       // jose authenticates and decrypts only when the tag, ciphertext, and AAD agree; disabling decompression prevents decompression bombs.
-      const result = await flattenedDecrypt(
-        envelope.jwe,
-        this.keys.getPrivateKey(header.kid),
-        {
-          keyManagementAlgorithms: ['ECDH-ES'],
-          contentEncryptionAlgorithms: ['A256GCM'],
-          maxDecompressedLength: 0,
-        },
-      );
+      const result = await flattenedDecrypt(jwe, privateKey, {
+        keyManagementAlgorithms: ['ECDH-ES'],
+        contentEncryptionAlgorithms: ['A256GCM'],
+        maxDecompressedLength: 0,
+      });
 
       // 解密后再次校验已认证头，并拒绝未保护头、上下文替换和过大的明文。
       // Revalidate the authenticated header after decryption, and reject unprotected headers, substituted context, and oversized plaintext.
@@ -143,75 +79,28 @@ export class JweCodecService {
       if (
         result.sharedUnprotectedHeader ||
         result.unprotectedHeader ||
-        !bytesEqual(result.additionalAuthenticatedData, expectedAad) ||
         result.plaintext.length >
           this.config.getOrThrow('SECURE_CHANNEL_MAX_PLAINTEXT_BYTES')
       ) {
         throw new Error('Invalid authenticated request context');
       }
 
-      const payload = securePayloadSchema.parse(
+      return securePayloadSchema.parse(
         JSON.parse(new TextDecoder().decode(result.plaintext)),
       );
-      const responseKey = await importJWK(
-        {
-          ...envelope.responseKey,
-          alg: 'ECDH-ES',
-          use: 'enc',
-        },
-        'ECDH-ES',
-        { extractable: false },
-      );
-
-      return {
-        payload,
-        responseKey,
-        responseKid,
-        responseContext: {
-          audience: challenge.record.audience,
-          nonce: envelope.nonce,
-          requestId: envelope.requestId,
-        },
-      };
     } catch {
       throw invalidEncryptedRequest();
     }
   }
 
   /**
-   * 创建新的 Flattened JWE 回执。这里不能复用请求内部的 epk，而是使用客户端单独提供的响应公钥。
-   * Create a new Flattened JWE receipt. It uses the client's dedicated response public key rather than reusing the request's internal epk.
-   * @param receipt 服务端生成的业务回执。/ Business receipt generated by the server.
-   * @param request 已认证请求携带的响应密钥和上下文。/ Response key and context carried by the authenticated request.
-   * @returns 绑定原请求 AAD 的加密响应。/ Encrypted response bound to the original request through AAD.
-   */
-  async encryptResponse(
-    receipt: SecureResponse,
-    request: DecryptedRequest,
-  ): Promise<FlattenedJWE> {
-    return new FlattenedEncrypt(
-      new TextEncoder().encode(JSON.stringify(receipt)),
-    )
-      .setProtectedHeader({
-        alg: 'ECDH-ES',
-        enc: 'A256GCM',
-        kid: request.responseKid,
-        v: SECURE_CHANNEL_PROTOCOL_VERSION,
-      })
-      .setAdditionalAuthenticatedData(
-        createResponseAad(request.responseContext),
-      )
-      .encrypt(request.responseKey);
-  }
-
-  /**
    * 仅解码 Base64URL 受保护头 JSON，不执行认证；调用方必须继续用 protectedHeaderSchema 校验。
    * Decode only the Base64URL protected-header JSON without authenticating it; callers must still validate it with protectedHeaderSchema.
-   * @param envelope 含有 JWE 的请求信封。/ Request envelope containing a JWE.
+   * @param jwe 结构已校验的 Flattened JWE。/ Structurally validated Flattened JWE.
    * @returns 尚未认证、需要按 unknown 处理的解析结果。/ Parsed, unauthenticated data that must be treated as unknown.
    */
-  private decodeHeader(envelope: SecureRequestEnvelope) {
-    const decoded = base64url.decode(envelope.jwe.protected);
+  private decodeHeader(jwe: { protected: string }) {
+    const decoded = base64url.decode(jwe.protected);
     return JSON.parse(new TextDecoder().decode(decoded)) as unknown;
   }
 }
