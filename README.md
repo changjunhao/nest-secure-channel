@@ -4,7 +4,7 @@ A NestJS-based secure communication channel designed to provide standard JWE req
 
 The project is intended to validate and host a secure communication protocol. It does not invent custom cryptographic algorithms or present client-side encryption as absolute protection against packet capture or scraping.
 
-> **Current status**: The secure channel, Node.js reference client, Redis-backed replay protection, and unit/integration test suites are implemented. The commands and protocol details below describe the current repository.
+> **Current status**: The secure channel, Node.js reference client, login and order-creation business examples, Redis-backed replay protection, and unit/integration test suites are implemented. The commands and protocol details below describe the current repository.
 
 ## Security Goals
 
@@ -27,7 +27,7 @@ Application-layer encryption can only increase the cost of packet capture, proto
 - Scrapers can execute the normal client workflow, so replay protection is not equivalent to scraping prevention.
 - JWE does not provide client authentication. Real applications still require authentication, authorization, quotas, and behavioral risk controls.
 - Encryption does not hide traffic metadata such as IP addresses, timing, routes, or message sizes.
-- The first release does not implement a login system, browser UI, CAPTCHA platform, or complete business idempotency system.
+- Login and orders are demonstrations using fixed credentials and process memory, not a production authentication system or cross-instance business idempotency guarantee.
 
 ## Technology Stack
 
@@ -285,6 +285,50 @@ The client accepts HTTP only for explicit loopback development URLs. Set `SECURE
 
 Stop Docker-managed Redis with `docker compose down`.
 
+### Business Request Examples
+
+With the server running, execute:
+
+```bash
+pnpm client:business
+```
+
+This command performs two complete encrypted business requests in sequence: login followed by order creation. The client workflow is in `clients/node/business-examples.ts`, and the server-side demo logic is in `src/examples/business-example.service.ts`.
+
+#### 1. Login
+
+Login reuses the demo email and password from the original “Password Encryption Scheme” article, but no longer manually splits RSA tokens, AES-encrypted passwords, and timestamps. The entire business object is encrypted as JWE plaintext, while HTTPS remains mandatory:
+
+```json
+{
+  "action": "login",
+  "email": "changjunhao@meimiao.net",
+  "password": "Life.like.summer.flowers"
+}
+```
+
+After validating the demo credentials, the server returns a random `accessToken` valid for five minutes, `tokenType=Bearer`, and `expiresIn`. The CLI prints neither the password nor the access token.
+
+#### 2. Create an Order
+
+The second request uses the token decrypted from the login response and carries an independent UUID idempotency key:
+
+```json
+{
+  "action": "create-order",
+  "accessToken": "<token from the login response>",
+  "idempotencyKey": "4d4ba1a9-fcf6-45f0-a967-ced7e655f2d2",
+  "amount": 12900,
+  "currency": "CNY"
+}
+```
+
+`amount` is expressed in minor currency units, so `12900` means 129.00 CNY. A successful response contains `orderId`, `status=created`, amount, currency, creation time, and `idempotentReplay`.
+
+A one-time nonce only prevents replay of the same JWE. To retry order creation after an uncertain network outcome, obtain a new challenge and encrypt a new request while reusing the same `idempotencyKey` and business content. The demo service returns the original order ID with `idempotentReplay=true`; reusing the key with a different amount or currency returns `409 IDEMPOTENCY_CONFLICT`.
+
+> **Demo boundaries**: Fixed credentials, sessions, and orders live in one process's memory, disappear on restart, and are not shared between instances. Production systems need real authentication, password hashing, persistent sessions or standard tokens, and database unique constraints plus transactions for business idempotency. Do not copy this in-memory implementation into production.
+
 ## Testing and Quality Checks
 
 Existing scripts:
@@ -333,6 +377,8 @@ pnpm build
 Integration tests cover:
 
 - A complete bidirectional JWE exchange using the real Node.js client.
+- Login and order-creation requests using real JWE encryption and response decryption.
+- Retrying an order with a new challenge and the same business idempotency key returning the same order.
 - Sequential replay of the same JWE, with only the first request succeeding.
 - At least 32 concurrent replay requests, with exactly one success and exactly one business handler invocation.
 - Two NestJS instances sharing Redis while still allowing the nonce to be consumed only once.
@@ -386,6 +432,7 @@ Emergency revocation may intentionally invalidate unconsumed challenges, but a r
 ```text
 nest-secure-channel/
 ├── clients/node/
+│   ├── business-examples.ts
 │   ├── exchange.ts
 │   ├── secure-channel-client.ts
 │   └── secure-channel-client.spec.ts
@@ -393,6 +440,9 @@ nest-secure-channel/
 │   └── generate-local-key.ts
 ├── src/
 │   ├── config/
+│   ├── examples/
+│   │   ├── business-example.schemas.ts
+│   │   └── business-example.service.ts
 │   ├── redis/
 │   │   ├── redis.module.ts
 │   │   ├── redis.service.ts

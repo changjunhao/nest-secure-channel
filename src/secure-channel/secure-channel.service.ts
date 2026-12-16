@@ -6,6 +6,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import { FlattenedJWE } from 'jose';
+import { BusinessExampleService } from '../examples/business-example.service.js';
 import { ChallengeService } from './challenge/challenge.service.js';
 import { JweCodecService } from './crypto/jwe-codec.service.js';
 import { invalidEnvelope } from './secure-channel.errors.js';
@@ -24,10 +25,12 @@ export class SecureChannelService {
   /**
    * @param challenges 校验并原子消费一次性 challenge。/ Validate and atomically consume single-use challenges.
    * @param codec 认证解密请求并加密响应。/ Authenticate/decrypt requests and encrypt responses.
+   * @param business 处理登录和订单示例的业务服务。/ Business service handling the login and order examples.
    */
   constructor(
     private readonly challenges: ChallengeService,
     private readonly codec: JweCodecService,
+    private readonly business: BusinessExampleService,
   ) {}
 
   /**
@@ -61,8 +64,11 @@ export class SecureChannelService {
     // 必须先确认密文和 AAD 已通过认证，再消费；消费必须先于任何业务副作用。
     // Consume only after ciphertext and AAD are authenticated, and always before any business side effect.
     await this.challenges.consume(challenge);
-    const receipt = this.handleMessage();
-    return this.codec.encryptResponse(receipt, request);
+    const response =
+      'message' in request.payload
+        ? this.handleMessage()
+        : this.business.handle(request.payload);
+    return this.codec.encryptResponse(response, request);
   }
 
   /**

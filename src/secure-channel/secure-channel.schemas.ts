@@ -7,6 +7,7 @@
  * Reading path: See secure-channel.types.ts for the related TypeScript contracts.
  */
 import { z } from 'zod';
+import { businessPayloadSchema } from '../examples/business-example.schemas.js';
 import {
   SECURE_CHANNEL_MESSAGE_METHOD,
   SECURE_CHANNEL_MESSAGE_PATH,
@@ -31,6 +32,12 @@ export const challengeRecordSchema = z
 export const messagePayloadSchema = z
   .object({ message: z.string().min(1).max(4_096) })
   .strict();
+
+/** 保留原消息回执示例，同时接受登录和创建订单业务明文。/ Keep the original message example while accepting login and create-order business plaintext. */
+export const securePayloadSchema = z.union([
+  messagePayloadSchema,
+  businessPayloadSchema,
+]);
 
 /** 校验客户端提供的 P-256 公钥，私钥字段 d 不允许出现。/ Validate a client-supplied P-256 public key; the private-key field d is not allowed. */
 export const publicJwkSchema = z

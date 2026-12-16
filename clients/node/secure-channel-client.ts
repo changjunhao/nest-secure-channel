@@ -7,6 +7,7 @@
  * Reading path: See src/secure-channel/secure-channel.service.ts for the corresponding server flow.
  */
 import { randomBytes } from 'node:crypto';
+import type { ZodType } from 'zod';
 import {
   calculateJwkThumbprint,
   exportJWK,
@@ -16,6 +17,13 @@ import {
   importJWK,
   JSONWebKeySet,
 } from 'jose';
+import {
+  createOrderResponseSchema,
+  CreateOrderRequest,
+  CreateOrderResponse,
+  loginResponseSchema,
+  LoginResponse,
+} from '../../src/examples/business-example.schemas.js';
 import {
   bytesEqual,
   createRequestAad,
@@ -27,9 +35,11 @@ import {
   jwksSchema,
   messageReceiptSchema,
   secureEnvelopeSchema,
+  securePayloadSchema,
 } from '../../src/secure-channel/secure-channel.schemas.js';
 import {
   MessageReceipt,
+  SecurePayload,
   SECURE_CHANNEL_PROTOCOL_VERSION,
 } from '../../src/secure-channel/secure-channel.types.js';
 
@@ -87,15 +97,48 @@ export class SecureChannelClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5_000;
   }
 
+  /** 发送原有文本消息示例。/ Send the original text-message example. */
+  async sendMessage(message: string): Promise<MessageReceipt> {
+    return this.exchange({ message }, messageReceiptSchema);
+  }
+
+  /** 使用原始演示凭据登录；凭据只出现在 JWE 明文中。/ Log in with raw demo credentials that appear only inside JWE plaintext. */
+  async login(email: string, password: string): Promise<LoginResponse> {
+    return this.exchange(
+      { action: 'login', email, password },
+      loginResponseSchema,
+    );
+  }
+
+  /** 使用登录令牌和独立幂等键创建订单。/ Create an order with a login token and a separate idempotency key. */
+  async createOrder(
+    input: Omit<CreateOrderRequest, 'action'>,
+  ): Promise<CreateOrderResponse> {
+    return this.exchange(
+      {
+        action: 'create-order',
+        accessToken: input.accessToken,
+        idempotencyKey: input.idempotencyKey,
+        amount: input.amount,
+        currency: input.currency,
+      },
+      createOrderResponseSchema,
+    );
+  }
+
   /**
    * 执行一次完整协议时间线：获取 JWKS → 申请 challenge → 生成临时响应密钥和 request ID → 构造 AAD 并加密 → 提交信封 → 验证并解密响应。
    * Execute the full protocol timeline: obtain JWKS → request a challenge → generate an ephemeral response key pair and request ID → build AAD and encrypt → submit envelope → authenticate and decrypt response.
    * 响应私钥只保存在本次调用的内存变量中，不写盘也不随请求发送。/ The response private key exists only in this call's in-memory variables; it is neither persisted nor sent with the request.
-   * @param message 要放入 JWE 明文的非空文本。/ Non-empty text to place in the JWE plaintext.
-   * @returns 通过结构、算法、头部和 AAD 校验的服务端回执。/ Server receipt validated for structure, algorithms, headers, and AAD.
+   * @param payload 要放入 JWE 明文的业务数据。/ Business payload to place in JWE plaintext.
+   * @param responseSchema 当前业务对应的严格响应 Schema。/ Strict response schema for the selected business operation.
+   * @returns 通过结构、算法、头部和 AAD 校验的服务端响应。/ Server response validated for structure, algorithms, headers, and AAD.
    * @throws 网络、超时、服务端拒绝、未知密钥或响应认证失败时抛出错误；不会自动重试已提交的消息。/ Throws on network failure, timeout, server rejection, unknown keys, or response-authentication failure; submitted messages are never retried automatically.
    */
-  async sendMessage(message: string): Promise<MessageReceipt> {
+  private async exchange<T>(
+    payload: SecurePayload,
+    responseSchema: ZodType<T>,
+  ): Promise<T> {
     // 三次 HTTP 请求依次为公钥、challenge 和加密消息；缓存有效时第一步可不发网络请求。
     // The three HTTP operations obtain keys, a challenge, and submit the encrypted message; the first may use cache.
     let jwks = await this.getJwks();
@@ -135,7 +178,9 @@ export class SecureChannelClient {
     });
     const serverKey = await importJWK(serverJwk, 'ECDH-ES');
     const jwe = await new FlattenedEncrypt(
-      new TextEncoder().encode(JSON.stringify({ message })),
+      new TextEncoder().encode(
+        JSON.stringify(securePayloadSchema.parse(payload)),
+      ),
     )
       .setProtectedHeader({
         alg: 'ECDH-ES',
@@ -190,7 +235,7 @@ export class SecureChannelClient {
       throw new Error('Response authentication context is invalid');
     }
 
-    return messageReceiptSchema.parse(
+    return responseSchema.parse(
       JSON.parse(new TextDecoder().decode(decrypted.plaintext)),
     );
   }

@@ -4,6 +4,7 @@
  * 运行位置：Vitest e2e 测试进程，由 `pnpm run test:e2e` 加载；覆盖交换、防重放、错误、HTTPS、TTL、限流和请求体上限。
  * Runtime: The Vitest e2e process loaded by `pnpm run test:e2e`; covers exchange, replay protection, errors, HTTPS, TTL, throttling, and body limits.
  */
+import { randomUUID } from 'node:crypto';
 import { SecureChannelClient } from '../clients/node/secure-channel-client.js';
 import { SecureRequestEnvelope } from '../src/secure-channel/secure-channel.schemas.js';
 import {
@@ -112,6 +113,39 @@ describe('Secure channel (e2e)', () => {
     ).resolves.toMatchObject({
       accepted: true,
     });
+  });
+
+  it('runs encrypted login and idempotent order creation', async () => {
+    const context = await boot();
+    const client = new SecureChannelClient({
+      baseUrl: context.url,
+      allowInsecureHttp: true,
+    });
+    const login = await client.login(
+      'changjunhao@meimiao.net',
+      'Life.like.summer.flowers',
+    );
+    const orderInput = {
+      accessToken: login.accessToken,
+      idempotencyKey: randomUUID(),
+      amount: 12_900,
+      currency: 'CNY' as const,
+    };
+
+    const created = await client.createOrder(orderInput);
+    const repeated = await client.createOrder(orderInput);
+
+    expect(login).toMatchObject({
+      action: 'login',
+      tokenType: 'Bearer',
+      expiresIn: 300,
+    });
+    expect(created).toMatchObject({
+      action: 'create-order',
+      status: 'created',
+      idempotentReplay: false,
+    });
+    expect(repeated).toEqual({ ...created, idempotentReplay: true });
   });
 
   it('publishes no private JWK material and disables challenge caching', async () => {

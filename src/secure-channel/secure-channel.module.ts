@@ -8,6 +8,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { Environment } from '../config/environment.js';
+import { BusinessExampleService } from '../examples/business-example.service.js';
 import { RedisModule } from '../redis/redis.module.js';
 import { RedisThrottlerStorage } from '../redis/redis-throttler.storage.js';
 import { ChallengeService } from './challenge/challenge.service.js';
@@ -59,6 +60,7 @@ import { SecureTransportGuard } from './secure-transport.guard.js';
   ],
   controllers: [SecureChannelController],
   providers: [
+    BusinessExampleService,
     KeyProviderService,
     JweCodecService,
     ChallengeService,

@@ -22,13 +22,13 @@ import { Environment } from '../../config/environment.js';
 import { KeyProviderService } from '../keys/key-provider.service.js';
 import { invalidEncryptedRequest } from '../secure-channel.errors.js';
 import {
-  messagePayloadSchema,
+  securePayloadSchema,
   publicJwkSchema,
   SecureRequestEnvelope,
 } from '../secure-channel.schemas.js';
 import {
-  MessagePayload,
-  MessageReceipt,
+  SecurePayload,
+  SecureResponse,
   SECURE_CHANNEL_PROTOCOL_VERSION,
   StoredChallenge,
 } from '../secure-channel.types.js';
@@ -58,7 +58,7 @@ const protectedHeaderSchema = z
  * An authenticated request together with its response-encryption material. payload is business plaintext; the other fields bind the response to the original request and ephemeral response key.
  */
 export interface DecryptedRequest {
-  payload: MessagePayload;
+  payload: SecurePayload;
   responseKey: CryptoKey;
   responseKid: string;
   responseContext: ResponseAadContext;
@@ -150,7 +150,7 @@ export class JweCodecService {
         throw new Error('Invalid authenticated request context');
       }
 
-      const payload = messagePayloadSchema.parse(
+      const payload = securePayloadSchema.parse(
         JSON.parse(new TextDecoder().decode(result.plaintext)),
       );
       const responseKey = await importJWK(
@@ -186,7 +186,7 @@ export class JweCodecService {
    * @returns 绑定原请求 AAD 的加密响应。/ Encrypted response bound to the original request through AAD.
    */
   async encryptResponse(
-    receipt: MessageReceipt,
+    receipt: SecureResponse,
     request: DecryptedRequest,
   ): Promise<FlattenedJWE> {
     return new FlattenedEncrypt(

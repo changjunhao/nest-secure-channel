@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit",
     "key:generate": "tsx scripts/generate-local-key.ts",
     "client:exchange": "tsx clients/node/exchange.ts",
+    "client:business": "tsx clients/node/business-examples.ts",
     "lint": "oxlint --type-aware src/ test/ clients/ scripts/",
     "test": "vitest run",
     "test:watch": "vitest",

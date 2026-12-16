@@ -4,7 +4,7 @@
 
 项目用于验证和承载安全通信协议，不自研密码学算法，也不将客户端加密描述为绝对防抓包或绝对防爬方案。
 
-> **当前状态**：安全通道、Node.js 参考客户端、基于 Redis 的防重放机制以及单元和集成测试均已实现。下述命令和协议细节均对应当前仓库。
+> **当前状态**：安全通道、Node.js 参考客户端、登录与创建订单业务示例、基于 Redis 的防重放机制以及单元和集成测试均已实现。下述命令和协议细节均对应当前仓库。
 
 ## 安全目标
 
@@ -27,7 +27,7 @@
 - 爬虫可以执行正常客户端流程，因此防重放不等于防爬。
 - JWE 不提供客户端身份认证；实际业务仍需认证、授权、配额和行为风控。
 - 加密不会隐藏 IP、时序、路由、报文长度等流量元数据。
-- 首版不实现登录系统、浏览器 UI、验证码平台或完整业务幂等系统。
+- 登录和订单仅是固定凭据与进程内存储的演示，不是生产认证系统，也不提供跨实例业务幂等保证。
 
 ## 技术栈
 
@@ -282,6 +282,50 @@ pnpm client:exchange -- "Hello over the secure channel"
 
 使用 `docker compose down` 停止由 Docker 管理的 Redis。
 
+### 业务请求示例
+
+启动服务端后运行：
+
+```bash
+pnpm client:business
+```
+
+该命令依次完成“登录”和“登录后创建订单”两个完整的加密业务请求。客户端实现位于 `clients/node/business-examples.ts`，服务端演示逻辑位于 `src/examples/business-example.service.ts`。
+
+#### 1. 登录
+
+登录沿用旧文章《密码加密方案》中的演示邮箱和密码，但不再手工拆分 RSA TOKEN、AES 密码和时间戳字段。整个业务对象统一作为 JWE 明文加密，HTTPS 仍是必需的传输底座：
+
+```json
+{
+  "action": "login",
+  "email": "changjunhao@meimiao.net",
+  "password": "Life.like.summer.flowers"
+}
+```
+
+服务端校验演示凭据后返回五分钟有效的随机 `accessToken`、`tokenType=Bearer` 和 `expiresIn`。CLI 不打印密码或访问令牌。
+
+#### 2. 创建订单
+
+第二个请求使用上一步解密得到的令牌，并携带独立的 UUID 幂等键：
+
+```json
+{
+  "action": "create-order",
+  "accessToken": "<登录响应中的令牌>",
+  "idempotencyKey": "4d4ba1a9-fcf6-45f0-a967-ced7e655f2d2",
+  "amount": 12900,
+  "currency": "CNY"
+}
+```
+
+`amount` 使用最小货币单位，`12900` 表示 129.00 CNY。成功响应包含 `orderId`、`status=created`、金额、币种、创建时间和 `idempotentReplay`。
+
+一次性 nonce 只能阻止同一份 JWE 被重放。网络结果不确定后，如果需要重试创建订单，应获取新的 challenge 并重新加密，同时复用相同 `idempotencyKey` 和业务内容。演示服务会返回原订单号并标记 `idempotentReplay=true`；相同幂等键对应不同金额或币种时返回 `409 IDEMPOTENCY_CONFLICT`。
+
+> **演示边界**：固定凭据、会话和订单均保存在单个进程内存中，重启即丢失，多实例之间不共享。生产系统应使用真实身份认证、密码哈希、持久化会话或标准令牌，以及数据库唯一约束和事务实现业务幂等；不要照搬该内存实现。
+
 ## 测试与质量检查
 
 现有脚本：
@@ -330,6 +374,8 @@ pnpm build
 集成测试覆盖：
 
 - 使用真实 Node.js 客户端完成双向 JWE 交换。
+- 登录与创建订单业务请求均经过真实 JWE 加密和响应解密。
+- 使用新 challenge 和相同业务幂等键重试订单时返回同一订单。
 - 相同 JWE 顺序重放只有第一次成功。
 - 至少 32 个并发重放请求中恰好一个成功，业务处理器只执行一次。
 - 两个 NestJS 实例共享 Redis 时仍只能消费 nonce 一次。
@@ -383,6 +429,7 @@ NestJS 应用端口不得绕过代理直接暴露公网。`NodeAdapter` 的 `tru
 ```text
 nest-secure-channel/
 ├── clients/node/
+│   ├── business-examples.ts
 │   ├── exchange.ts
 │   ├── secure-channel-client.ts
 │   └── secure-channel-client.spec.ts
@@ -390,6 +437,9 @@ nest-secure-channel/
 │   └── generate-local-key.ts
 ├── src/
 │   ├── config/
+│   ├── examples/
+│   │   ├── business-example.schemas.ts
+│   │   └── business-example.service.ts
 │   ├── redis/
 │   │   ├── redis.module.ts
 │   │   ├── redis.service.ts

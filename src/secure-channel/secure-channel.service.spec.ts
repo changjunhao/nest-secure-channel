@@ -5,6 +5,7 @@
  * Runtime: The Vitest unit-test process; no real JWE or Redis operations are performed.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { BusinessExampleService } from '../examples/business-example.service.js';
 import { ChallengeService } from './challenge/challenge.service.js';
 import {
   DecryptedRequest,
@@ -43,6 +44,7 @@ describe('SecureChannelService', () => {
   const readRequestKeyId = vi.fn();
   const decryptRequest = vi.fn();
   const encryptResponse = vi.fn();
+  const handleBusiness = vi.fn();
   let service: SecureChannelService;
   let stored: StoredChallenge;
   let decrypted: DecryptedRequest;
@@ -72,6 +74,7 @@ describe('SecureChannelService', () => {
         decryptRequest,
         encryptResponse,
       } as unknown as JweCodecService,
+      { handle: handleBusiness } as unknown as BusinessExampleService,
     );
   });
 
@@ -93,6 +96,32 @@ describe('SecureChannelService', () => {
 
     await expect(service.exchange(envelope(), false)).rejects.toThrow('replay');
     expect(encryptResponse).not.toHaveBeenCalled();
+  });
+
+  it('dispatches business payloads after consumption and before encryption', async () => {
+    decrypted.payload = {
+      action: 'login',
+      email: 'changjunhao@meimiao.net',
+      password: 'secret',
+    };
+    const loginResponse = {
+      action: 'login',
+      accessToken: 'C'.repeat(43),
+      tokenType: 'Bearer',
+      expiresIn: 300,
+    };
+    handleBusiness.mockReturnValue(loginResponse);
+
+    await service.exchange(envelope(), false);
+
+    expect(handleBusiness).toHaveBeenCalledWith(decrypted.payload);
+    expect(encryptResponse).toHaveBeenCalledWith(loginResponse, decrypted);
+    expect(consume.mock.invocationCallOrder[0]).toBeLessThan(
+      handleBusiness.mock.invocationCallOrder[0],
+    );
+    expect(handleBusiness.mock.invocationCallOrder[0]).toBeLessThan(
+      encryptResponse.mock.invocationCallOrder[0],
+    );
   });
 
   it('rejects query strings before cryptographic processing', async () => {

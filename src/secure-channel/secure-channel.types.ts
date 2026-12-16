@@ -6,6 +6,11 @@
  * 阅读导航：运行时输入校验见 secure-channel.schemas.ts，AAD 组装见 crypto/request-context.ts。
  * Reading path: See secure-channel.schemas.ts for runtime validation and crypto/request-context.ts for AAD construction.
  */
+import type {
+  BusinessPayload,
+  BusinessResponse,
+} from '../examples/business-example.schemas.js';
+
 /**
  * 安全通道线协议版本及消息端点。修改这些值会改变客户端与服务端必须共同遵守的协议。
  * Wire-protocol version and message endpoint for the secure channel. Changing them changes the contract shared by clients and servers.
@@ -68,3 +73,9 @@ export interface MessageReceipt {
   accepted: true;
   receivedAt: string;
 }
+
+/** 安全通道支持的原消息或业务明文。/ Original message or business plaintext supported by the secure channel. */
+export type SecurePayload = MessagePayload | BusinessPayload;
+
+/** 安全通道加密返回的原回执或业务响应。/ Original receipt or business response returned in an encrypted response. */
+export type SecureResponse = MessageReceipt | BusinessResponse;
