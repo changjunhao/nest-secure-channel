@@ -97,4 +97,17 @@ describe('KeyProviderService', () => {
       'Unknown secure channel key',
     );
   });
+
+  it('rejects malformed private key JSON config', async () => {
+    const config = {
+      getOrThrow: (key: string) =>
+        key === 'SECURE_CHANNEL_PRIVATE_KEYS_JSON'
+          ? '{not-json'
+          : current.kid,
+    } as unknown as ConfigService<Environment, true>;
+
+    await expect(new KeyProviderService(config).onModuleInit()).rejects.toThrow(
+      'must be valid JSON',
+    );
+  });
 });

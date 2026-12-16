@@ -175,4 +175,35 @@ describe('ChannelSecurityGuard', () => {
       UnauthorizedException,
     );
   });
+
+  it('falls back to request.url when originalUrl is missing', async () => {
+    const { guard, context, signatures } = contextFor('signed', {
+      originalUrl: undefined,
+    });
+
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+    expect(signatures.verify).toHaveBeenCalledWith(
+      expect.objectContaining({ target: '/v1/examples/orders' }),
+    );
+  });
+
+  it('rejects non-rooted targets and missing methods without touching storage', async () => {
+    const badTarget = contextFor('signed', {
+      originalUrl: 'v1/examples/orders',
+    });
+
+    await expect(
+      badTarget.guard.canActivate(badTarget.context),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(badTarget.signatures.verify).not.toHaveBeenCalled();
+    expect(badTarget.replay.consume).not.toHaveBeenCalled();
+
+    const missingMethod = contextFor('signed', { method: '' });
+
+    await expect(
+      missingMethod.guard.canActivate(missingMethod.context),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+    expect(missingMethod.signatures.verify).not.toHaveBeenCalled();
+    expect(missingMethod.replay.consume).not.toHaveBeenCalled();
+  });
 });

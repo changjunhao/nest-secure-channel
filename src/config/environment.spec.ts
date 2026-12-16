@@ -52,4 +52,10 @@ describe('environmentSchema', () => {
       environmentSchema.parse({ ...required, TRUST_PROXY: '1' }),
     ).toThrow();
   });
+
+  it('treats an empty trust proxy value as unset', () => {
+    expect(
+      environmentSchema.parse({ ...required, TRUST_PROXY: '' }).TRUST_PROXY,
+    ).toBeUndefined();
+  });
 });

@@ -53,15 +53,3 @@ export function invalidEncryptedRequest(): BadRequestException {
     message: 'Encrypted request could not be authenticated',
   });
 }
-
-/**
- * 创建外层信封结构或查询上下文无效的错误。
- * Create an error for an invalid outer-envelope structure or query context.
- * @returns 带稳定错误码的 400 异常。/ A 400 exception with a stable error code.
- */
-export function invalidEnvelope(): BadRequestException {
-  return new BadRequestException({
-    code: 'INVALID_ENVELOPE',
-    message: 'Request envelope is invalid',
-  });
-}

@@ -4,6 +4,7 @@
  * 运行位置：Vitest 单元测试进程，使用真实 HMAC/JWE 和内存 fetch mock，不启动 HTTP 端口。
  * Runtime: The Vitest unit-test process with real HMAC/JWE and an in-memory fetch mock; no HTTP port is opened.
  */
+import { randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Environment } from '../../src/config/environment.js';
@@ -256,5 +257,196 @@ describe('SecureChannelClient', () => {
     }
     // 第一次调用为发现文档 + 请求共 2 次，第二次发现文档命中缓存只发请求 1 次；没有重试额外请求。
     expect(fetchMock.mock.calls.length).toBe(3);
+  });
+
+  it('creates an order with a signed body, Authorization header, and parsed response', async () => {
+    const accessToken = 'C'.repeat(43);
+    const idempotencyKey = randomUUID();
+    const orderId = randomUUID();
+    const createdAt = new Date().toISOString();
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(requestUrl(input));
+      if (url.pathname === '/v1/secure-channel/keys') {
+        return Response.json(discovery());
+      }
+      expect(url.pathname).toBe('/v1/examples/orders');
+      expect(init?.method).toBe('POST');
+      expectValidSignature(init, 'POST', '/v1/examples/orders');
+      expect(headerValue(init, 'authorization')).toBe(`Bearer ${accessToken}`);
+      expect(JSON.parse(requestBody(init) ?? '{}')).toEqual({
+        action: 'create-order',
+        idempotencyKey,
+        amount: 12_900,
+        currency: 'CNY',
+      });
+      return Response.json({
+        action: 'create-order',
+        orderId,
+        amount: 12_900,
+        currency: 'CNY',
+        status: 'created',
+        createdAt,
+        idempotentReplay: false,
+      });
+    });
+    const client = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: fetchMock,
+      signingKeys: [signingKey],
+    });
+
+    await expect(
+      client.createOrder({
+        accessToken,
+        idempotencyKey,
+        amount: 12_900,
+        currency: 'CNY',
+      }),
+    ).resolves.toMatchObject({
+      action: 'create-order',
+      orderId,
+      idempotentReplay: false,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts the default fetch implementation when none is provided', () => {
+    expect(
+      () =>
+        new SecureChannelClient({
+          baseUrl: 'https://example.com',
+          signingKeys: [signingKey],
+        }),
+    ).not.toThrow();
+  });
+
+  it('rejects encrypted requests when discovery is missing the active key', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      expect(new URL(requestUrl(input)).pathname).toBe(
+        '/v1/secure-channel/keys',
+      );
+      return Response.json({ ...discovery(), activeKid: 'missing-kid' });
+    });
+    const client = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: fetchMock,
+      signingKeys: [signingKey],
+    });
+
+    await expect(client.login('demo@example.com', 'pw')).rejects.toThrow(
+      'Discovery document is missing the active key',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects requests when no local signing key is accepted by the server', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      Response.json({ ...discovery(), signingKids: ['other-kid'] }),
+    );
+    const client = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: fetchMock,
+      signingKeys: [signingKey],
+    });
+
+    await expect(client.sendMessage('secret')).rejects.toThrow(
+      'No configured signing key is accepted by the server',
+    );
+  });
+
+  it('surfaces discovery HTTP failures with only the status code', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response('unavailable', { status: 503 }),
+    );
+    const client = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: fetchMock,
+      signingKeys: [signingKey],
+    });
+
+    await expect(client.sendMessage('secret')).rejects.toMatchObject({
+      status: 503,
+      code: undefined,
+      requestId: undefined,
+    });
+  });
+
+  it('keeps only the status when error responses lack problem metadata', async () => {
+    const nonJsonFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(requestUrl(input));
+      if (url.pathname === '/v1/secure-channel/keys') {
+        return Response.json(discovery());
+      }
+      return new Response('gateway failure', { status: 502 });
+    });
+    const nonJsonClient = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: nonJsonFetch,
+      signingKeys: [signingKey],
+    });
+    await expect(nonJsonClient.sendMessage('secret')).rejects.toMatchObject({
+      status: 502,
+      code: undefined,
+      requestId: undefined,
+    });
+
+    const jsonFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(requestUrl(input));
+      if (url.pathname === '/v1/secure-channel/keys') {
+        return Response.json(discovery());
+      }
+      return Response.json({ title: 'Bad Gateway' }, { status: 502 });
+    });
+    const jsonClient = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: jsonFetch,
+      signingKeys: [signingKey],
+    });
+    await expect(jsonClient.sendMessage('secret')).rejects.toMatchObject({
+      status: 502,
+      code: undefined,
+      requestId: undefined,
+    });
+  });
+
+  it('aborts discovery and request fetches that exceed the request timeout', async () => {
+    const hanging = (init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      });
+
+    const discoveryTimeoutFetch = vi.fn<typeof fetch>((_input, init) =>
+      hanging(init),
+    );
+    const discoveryTimeoutClient = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: discoveryTimeoutFetch,
+      signingKeys: [signingKey],
+      requestTimeoutMs: 10,
+    });
+    await expect(
+      discoveryTimeoutClient.sendMessage('secret'),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(discoveryTimeoutFetch).toHaveBeenCalledTimes(1);
+
+    const requestTimeoutFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(requestUrl(input));
+      if (url.pathname === '/v1/secure-channel/keys') {
+        return Response.json(discovery());
+      }
+      return hanging(init);
+    });
+    const requestTimeoutClient = new SecureChannelClient({
+      baseUrl: 'https://example.com',
+      fetch: requestTimeoutFetch,
+      signingKeys: [signingKey],
+      requestTimeoutMs: 10,
+    });
+    await expect(
+      requestTimeoutClient.sendMessage('secret'),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(requestTimeoutFetch).toHaveBeenCalledTimes(2);
   });
 });
